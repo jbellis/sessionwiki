@@ -469,6 +469,7 @@ fn frame_children(
 }
 
 struct RawCall {
+    stream: Option<String>,
     id: Option<String>,
     terminal_id: Option<String>,
     run: Option<String>,
@@ -476,6 +477,7 @@ struct RawCall {
 }
 
 struct Terminal {
+    stream: String,
     id: String,
     run: Option<String>,
     failed: bool,
@@ -491,7 +493,7 @@ struct Projection {
     messages: Vec<Message>,
     raw_paths: Vec<RawCall>,
     terminals: Vec<Terminal>,
-    terminal_records: HashSet<String>,
+    terminal_records: HashSet<(String, String)>,
     failed: HashSet<String>,
     records: HashSet<String>,
     intents: HashSet<String>,
@@ -513,7 +515,7 @@ impl Projection {
             let selected = stream.is_some_and(|stream| {
                 record.pointer("/stream/id").and_then(Value::as_str) == Some(stream)
             });
-            if selected && terminal_envelope(record) {
+            if (stream.is_none() || selected) && terminal_envelope(record) {
                 self.terminal(record);
             } else if supported_record(record) && (stream.is_none() || selected) {
                 self.record(record, retained);
@@ -554,7 +556,7 @@ impl Projection {
         }
         if committed {
             for call in event["tool_calls"].as_array().into_iter().flatten() {
-                self.collect_paths(call, payload.get("run_id"));
+                self.collect_paths(call, payload.get("run_id"), value.pointer("/stream/id"));
             }
         }
         match value["payload_type"].as_str() {
@@ -607,6 +609,9 @@ impl Projection {
     }
 
     fn terminal(&mut self, value: &Value) {
+        let Some(stream) = value.pointer("/stream/id").and_then(super::nonblank) else {
+            return;
+        };
         let record = &value["payload"]["record"];
         let Some(id) = super::nonblank(&record["call_id"]) else {
             return;
@@ -616,10 +621,16 @@ impl Projection {
             Some("completed") => false,
             _ => return,
         };
-        if !first_id(&mut self.terminal_records, value.get("id")) {
-            return;
+        if let Some(record_id) = value.get("id").and_then(super::nonblank) {
+            if !self
+                .terminal_records
+                .insert((stream.to_owned(), record_id.to_owned()))
+            {
+                return;
+            }
         }
         self.terminals.push(Terminal {
+            stream: stream.to_owned(),
             id: id.to_owned(),
             run: super::nonblank(&value["payload"]["run_id"]).map(str::to_owned),
             failed,
@@ -631,8 +642,9 @@ impl Projection {
         // matches the whole ID; a known run matches that run and missing-run
         // calls. Mark ambiguous buckets once rather than revisiting their calls
         // for every terminal.
-        type Bucket<'a> = (&'a str, Option<&'a str>);
-        let mut totals: HashMap<&str, (usize, usize)> = HashMap::new();
+        type Id<'a> = (&'a str, &'a str);
+        type Bucket<'a> = (&'a str, &'a str, Option<&'a str>);
+        let mut totals: HashMap<Id<'_>, (usize, usize)> = HashMap::new();
         let mut buckets: HashMap<Bucket<'_>, (usize, usize)> = HashMap::new();
         for (index, call) in self.raw_paths.iter().enumerate() {
             let Some(id) = call
@@ -642,10 +654,17 @@ impl Projection {
             else {
                 continue;
             };
-            let total = totals.entry(id).or_insert((0, index));
+            let Some(stream) = call
+                .stream
+                .as_deref()
+                .filter(|stream| !stream.trim().is_empty())
+            else {
+                continue;
+            };
+            let total = totals.entry((stream, id)).or_insert((0, index));
             total.0 += 1;
             let bucket = buckets
-                .entry((id, call.run.as_deref()))
+                .entry((stream, id, call.run.as_deref()))
                 .or_insert((0, index));
             bucket.0 += 1;
         }
@@ -654,11 +673,15 @@ impl Projection {
         let mut ambiguous_buckets = HashSet::new();
         for terminal in &self.terminals {
             let id = terminal.id.as_str();
+            let stream = terminal.stream.as_str();
             let (count, index) = match terminal.run.as_deref() {
-                None => totals.get(id).copied().unwrap_or((0, 0)),
+                None => totals.get(&(stream, id)).copied().unwrap_or((0, 0)),
                 Some(run) => {
-                    let exact = buckets.get(&(id, Some(run))).copied().unwrap_or((0, 0));
-                    let missing = buckets.get(&(id, None)).copied().unwrap_or((0, 0));
+                    let exact = buckets
+                        .get(&(stream, id, Some(run)))
+                        .copied()
+                        .unwrap_or((0, 0));
+                    let missing = buckets.get(&(stream, id, None)).copied().unwrap_or((0, 0));
                     (
                         exact.0 + missing.0,
                         if exact.0 > 0 { exact.1 } else { missing.1 },
@@ -675,11 +698,11 @@ impl Projection {
             } else if count > 1 {
                 match terminal.run.as_deref() {
                     None => {
-                        ambiguous_ids.insert(id);
+                        ambiguous_ids.insert((stream, id));
                     }
                     Some(run) => {
-                        ambiguous_buckets.insert((id, Some(run)));
-                        ambiguous_buckets.insert((id, None));
+                        ambiguous_buckets.insert((stream, id, Some(run)));
+                        ambiguous_buckets.insert((stream, id, None));
                     }
                 }
             }
@@ -689,16 +712,17 @@ impl Projection {
             .filter_map(|(index, (failed, completed))| {
                 let call = &self.raw_paths[index];
                 let id = call.terminal_id.as_deref().expect("indexed call has an ID");
+                let stream = call.stream.as_deref().expect("indexed call has a stream");
                 (failed
                     && !completed
-                    && !ambiguous_ids.contains(id)
-                    && !ambiguous_buckets.contains(&(id, call.run.as_deref())))
+                    && !ambiguous_ids.contains(&(stream, id))
+                    && !ambiguous_buckets.contains(&(stream, id, call.run.as_deref())))
                 .then_some(index)
             })
             .collect()
     }
 
-    fn collect_paths(&mut self, call: &Value, run: Option<&Value>) {
+    fn collect_paths(&mut self, call: &Value, run: Option<&Value>, stream: Option<&Value>) {
         let id = call
             .get("call_id")
             .or_else(|| call.get("id"))
@@ -707,6 +731,7 @@ impl Projection {
         let mut paths = Vec::new();
         collect_call_paths(call, &mut paths);
         self.raw_paths.push(RawCall {
+            stream: stream.and_then(super::nonblank).map(str::to_owned),
             id,
             terminal_id: super::nonblank(&call["call_id"]).map(str::to_owned),
             run: run.and_then(super::nonblank).map(str::to_owned),
@@ -1715,17 +1740,119 @@ mod tests {
     }
 
     #[test]
+    fn retained_frame_only_failed_terminal_is_applied_across_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let call = run(
+            1,
+            json!({"kind":"assistant_tool_calls_committed", "tool_calls":[
+                {"call_id":"edit", "name":"edit_file", "args":{"path":"failed.rs"}}
+            ]}),
+        );
+        let terminal = record(
+            2,
+            "tool_batch.effect.terminal",
+            json!({"kind":"tool_batch_effect", "run_id":"run-1", "record":{"kind":"terminal", "call_id":"edit", "outcome":{"kind":"failed"}}}),
+        );
+        let padding = || frame(vec![json!({"padding":"x".repeat(5000)})]);
+        let records = [
+            frame(vec![call]),
+            padding(),
+            frame(vec![terminal]),
+            padding(),
+            frame(vec![]),
+        ];
+        let path = write(directory.path(), "session-1/session.jsonl", &records);
+        for window in [None, Some((300, 300, 300))] {
+            crate::util::TEST_WINDOW.with(|w| w.set(window));
+            let session = Muse::default().parse(&path).unwrap();
+            crate::util::TEST_WINDOW.with(|w| w.set(None));
+            assert!(
+                session.operational_edited_paths.is_empty(),
+                "window={window:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_only_terminals_are_scoped_to_their_embedded_stream() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut a = run(
+            1,
+            json!({"kind":"assistant_tool_calls_committed", "tool_calls":[
+                {"call_id":"same", "name":"edit_file", "args":{"path":"a.rs"}}
+            ]}),
+        );
+        let mut b = run(
+            2,
+            json!({"kind":"assistant_tool_calls_committed", "tool_calls":[
+                {"call_id":"same", "name":"edit_file", "args":{"path":"b.rs"}}
+            ]}),
+        );
+        let mut c = run(
+            6,
+            json!({"kind":"assistant_tool_calls_committed", "tool_calls":[
+                {"call_id":"same", "name":"edit_file", "args":{"path":"c.rs"}}
+            ]}),
+        );
+        a["stream"]["id"] = json!("stream-a");
+        b["stream"]["id"] = json!("stream-b");
+        c["stream"]["id"] = json!("stream-c");
+        let terminal = |sequence, stream, status| {
+            let mut value = record(
+                sequence,
+                "tool_batch.effect.terminal",
+                json!({
+                    "kind":"tool_batch_effect", "run_id":"run-1",
+                    "record":{"kind":"terminal", "call_id":"same", "outcome":{"kind":status}}
+                }),
+            );
+            value["stream"]["id"] = json!(stream);
+            value
+        };
+        let records = [frame(vec![
+            a,
+            b,
+            c,
+            terminal(3, "foreign", "failed"),
+            terminal(4, "stream-a", "failed"),
+            terminal(5, "stream-b", "completed"),
+        ])];
+        let path = write(directory.path(), "session-1/session.jsonl", &records);
+        let session = Muse::default().parse(&path).unwrap();
+        assert_eq!(session.operational_edited_paths, ["b.rs", "c.rs"]);
+
+        // A missing embedded stream is never a wildcard in the correlation.
+        let mut projection = Projection::default();
+        projection.raw_paths.push(RawCall {
+            stream: None,
+            id: Some("same".into()),
+            terminal_id: Some("same".into()),
+            run: Some("run-1".into()),
+            paths: vec!["unknown.rs".into()],
+        });
+        projection.terminals.push(Terminal {
+            stream: "stream-a".into(),
+            id: "same".into(),
+            run: Some("run-1".into()),
+            failed: true,
+        });
+        assert!(projection.failed_terminal_calls().is_empty());
+    }
+
+    #[test]
     fn reused_call_ids_match_per_run_and_missing_run_abstains() {
         let mut projection = Projection::default();
         for i in 0..1000 {
             for id in ["scoped", "ambiguous"] {
                 projection.raw_paths.push(RawCall {
+                    stream: Some("session-1".to_owned()),
                     id: Some(id.to_owned()),
                     terminal_id: Some(id.to_owned()),
                     run: Some(format!("run-{i}")),
                     paths: vec![format!("{id}-{i}")],
                 });
                 projection.terminals.push(Terminal {
+                    stream: "session-1".to_owned(),
                     id: id.to_owned(),
                     run: Some(format!("run-{i}")),
                     failed: i % 2 == 0,
@@ -1735,6 +1862,7 @@ mod tests {
         // An ID-only terminal could refer to any run and invalidates all
         // otherwise unique negative evidence for that ID.
         projection.terminals.push(Terminal {
+            stream: "session-1".to_owned(),
             id: "ambiguous".to_owned(),
             run: None,
             failed: false,
