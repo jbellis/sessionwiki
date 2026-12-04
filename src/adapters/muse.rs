@@ -627,49 +627,73 @@ impl Projection {
     }
 
     fn failed_terminal_calls(&self) -> HashSet<usize> {
-        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        // Each index stores a count and one candidate. A missing terminal run
+        // matches the whole ID; a known run matches that run and missing-run
+        // calls. Mark ambiguous buckets once rather than revisiting their calls
+        // for every terminal.
+        type Bucket<'a> = (&'a str, Option<&'a str>);
+        let mut totals: HashMap<&str, (usize, usize)> = HashMap::new();
+        let mut buckets: HashMap<Bucket<'_>, (usize, usize)> = HashMap::new();
         for (index, call) in self.raw_paths.iter().enumerate() {
-            if let Some(id) = call
+            let Some(id) = call
                 .terminal_id
                 .as_deref()
                 .filter(|id| !id.trim().is_empty())
-            {
-                by_id.entry(id).or_default().push(index);
-            }
-        }
-        let mut outcomes: HashMap<usize, (bool, bool, bool)> = HashMap::new();
-        for terminal in &self.terminals {
-            let Some(candidates) = by_id.get(terminal.id.as_str()) else {
+            else {
                 continue;
             };
-            let mut matches = candidates.iter().copied().filter(|&index| {
-                let run = self.raw_paths[index].run.as_deref();
-                match (run, terminal.run.as_deref()) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
+            let total = totals.entry(id).or_insert((0, index));
+            total.0 += 1;
+            let bucket = buckets
+                .entry((id, call.run.as_deref()))
+                .or_insert((0, index));
+            bucket.0 += 1;
+        }
+        let mut outcomes: HashMap<usize, (bool, bool)> = HashMap::new();
+        let mut ambiguous_ids = HashSet::new();
+        let mut ambiguous_buckets = HashSet::new();
+        for terminal in &self.terminals {
+            let id = terminal.id.as_str();
+            let (count, index) = match terminal.run.as_deref() {
+                None => totals.get(id).copied().unwrap_or((0, 0)),
+                Some(run) => {
+                    let exact = buckets.get(&(id, Some(run))).copied().unwrap_or((0, 0));
+                    let missing = buckets.get(&(id, None)).copied().unwrap_or((0, 0));
+                    (
+                        exact.0 + missing.0,
+                        if exact.0 > 0 { exact.1 } else { missing.1 },
+                    )
                 }
-            });
-            match (matches.next(), matches.next()) {
-                (Some(index), None) => {
-                    let entry = outcomes.entry(index).or_default();
-                    if terminal.failed {
-                        entry.0 = true;
-                    } else {
-                        entry.1 = true;
+            };
+            if count == 1 {
+                let entry = outcomes.entry(index).or_default();
+                if terminal.failed {
+                    entry.0 = true;
+                } else {
+                    entry.1 = true;
+                }
+            } else if count > 1 {
+                match terminal.run.as_deref() {
+                    None => {
+                        ambiguous_ids.insert(id);
+                    }
+                    Some(run) => {
+                        ambiguous_buckets.insert((id, Some(run)));
+                        ambiguous_buckets.insert((id, None));
                     }
                 }
-                (Some(first), Some(second)) => {
-                    for index in [first, second].into_iter().chain(matches) {
-                        outcomes.entry(index).or_default().2 = true;
-                    }
-                }
-                _ => {}
             }
         }
         outcomes
             .into_iter()
-            .filter_map(|(index, (failed, completed, ambiguous))| {
-                (failed && !completed && !ambiguous).then_some(index)
+            .filter_map(|(index, (failed, completed))| {
+                let call = &self.raw_paths[index];
+                let id = call.terminal_id.as_deref().expect("indexed call has an ID");
+                (failed
+                    && !completed
+                    && !ambiguous_ids.contains(id)
+                    && !ambiguous_buckets.contains(&(id, call.run.as_deref())))
+                .then_some(index)
             })
             .collect()
     }
@@ -1688,6 +1712,42 @@ mod tests {
                 "repo/sibling.rs"
             ]
         );
+    }
+
+    #[test]
+    fn reused_call_ids_match_per_run_and_missing_run_abstains() {
+        let mut projection = Projection::default();
+        for i in 0..1000 {
+            for id in ["scoped", "ambiguous"] {
+                projection.raw_paths.push(RawCall {
+                    id: Some(id.to_owned()),
+                    terminal_id: Some(id.to_owned()),
+                    run: Some(format!("run-{i}")),
+                    paths: vec![format!("{id}-{i}")],
+                });
+                projection.terminals.push(Terminal {
+                    id: id.to_owned(),
+                    run: Some(format!("run-{i}")),
+                    failed: i % 2 == 0,
+                });
+            }
+        }
+        // An ID-only terminal could refer to any run and invalidates all
+        // otherwise unique negative evidence for that ID.
+        projection.terminals.push(Terminal {
+            id: "ambiguous".to_owned(),
+            run: None,
+            failed: false,
+        });
+        let rejected = projection.failed_terminal_calls();
+        assert_eq!(rejected.len(), 500);
+        for (index, call) in projection.raw_paths.iter().enumerate() {
+            let i = index / 2;
+            assert_eq!(
+                rejected.contains(&index),
+                call.terminal_id.as_deref() == Some("scoped") && i % 2 == 0
+            );
+        }
     }
 
     #[test]
