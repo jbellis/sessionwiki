@@ -12,7 +12,7 @@ use crate::model::{Message, Role, Session, ToolCall, ToolResult};
 use anyhow::{ensure, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -260,7 +260,9 @@ impl Adapter for Muse {
             projection.cwd = provenance.cwd;
             projection.raw_paths = provenance.raw_paths;
             projection.failed = provenance.failed;
+            projection.terminals = provenance.terminals;
         }
+        let rejected = projection.failed_terminal_calls();
         let title = projection
             .title
             .unwrap_or_else(|| title_from_messages(&projection.messages));
@@ -279,8 +281,15 @@ impl Adapter for Muse {
                 projection
                     .raw_paths
                     .into_iter()
-                    .filter(|(id, _)| id.as_ref().is_none_or(|id| !projection.failed.contains(id)))
-                    .map(|(_, path)| path)
+                    .enumerate()
+                    .filter(|(index, call)| {
+                        !rejected.contains(index)
+                            && call
+                                .id
+                                .as_ref()
+                                .is_none_or(|id| !projection.failed.contains(id))
+                    })
+                    .flat_map(|(_, call)| call.paths)
                     .collect(),
             ),
             compacted_prefix: false,
@@ -372,6 +381,19 @@ fn supported_record(value: &Value) -> bool {
         }
 }
 
+// Terminals are provenance-only and must not influence stream selection.
+fn terminal_envelope(value: &Value) -> bool {
+    value["schema_version"] == 1
+        && value["payload_schema_version"] == 1
+        && value["payload_type"] == "tool_batch.effect.terminal"
+        && value.pointer("/stream/kind").and_then(Value::as_str) == Some("session")
+        && value.pointer("/payload/kind").and_then(Value::as_str) == Some("tool_batch_effect")
+        && value
+            .pointer("/payload/record/kind")
+            .and_then(Value::as_str)
+            == Some("terminal")
+}
+
 struct FrameBudget {
     bytes: usize,
     records: usize,
@@ -446,6 +468,19 @@ fn frame_children(
     }
 }
 
+struct RawCall {
+    id: Option<String>,
+    terminal_id: Option<String>,
+    run: Option<String>,
+    paths: Vec<String>,
+}
+
+struct Terminal {
+    id: String,
+    run: Option<String>,
+    failed: bool,
+}
+
 #[derive(Default)]
 struct Projection {
     provenance_only: bool,
@@ -454,7 +489,9 @@ struct Projection {
     started: Option<DateTime<Utc>>,
     ended: Option<DateTime<Utc>>,
     messages: Vec<Message>,
-    raw_paths: Vec<(Option<String>, String)>,
+    raw_paths: Vec<RawCall>,
+    terminals: Vec<Terminal>,
+    terminal_records: HashSet<String>,
     failed: HashSet<String>,
     records: HashSet<String>,
     intents: HashSet<String>,
@@ -473,11 +510,12 @@ impl Projection {
             records: 10_000,
         };
         flatten(&value, false, 0, &mut budget, &mut |record, retained| {
-            if supported_record(record)
-                && stream.is_none_or(|stream| {
-                    record.pointer("/stream/id").and_then(Value::as_str) == Some(stream)
-                })
-            {
+            let selected = stream.is_some_and(|stream| {
+                record.pointer("/stream/id").and_then(Value::as_str) == Some(stream)
+            });
+            if selected && terminal_envelope(record) {
+                self.terminal(record);
+            } else if supported_record(record) && (stream.is_none() || selected) {
                 self.record(record, retained);
             }
         });
@@ -491,10 +529,9 @@ impl Projection {
         let metadata = value["payload_type"] == "runtime.session.metadata" && !retained;
         let committed =
             runtime && payload["kind"] == "run" && kind == "assistant_tool_calls_committed";
-        let alternate = kind != "assistant_tool_calls_committed" && kind.contains("tool_call");
         let result_batch =
             runtime && payload["kind"] == "run" && kind == "tool_result_batch_committed";
-        if self.provenance_only && !(metadata || committed || alternate || result_batch) {
+        if self.provenance_only && !(metadata || committed || result_batch) {
             return;
         }
         if !first_id(&mut self.records, value.get("id")) {
@@ -517,10 +554,8 @@ impl Projection {
         }
         if committed {
             for call in event["tool_calls"].as_array().into_iter().flatten() {
-                self.collect_paths(call);
+                self.collect_paths(call, payload.get("run_id"));
             }
-        } else if alternate {
-            self.collect_paths(event);
         }
         match value["payload_type"].as_str() {
             Some("session.name.changed") if !retained => {
@@ -571,7 +606,75 @@ impl Projection {
         }
     }
 
-    fn collect_paths(&mut self, call: &Value) {
+    fn terminal(&mut self, value: &Value) {
+        let record = &value["payload"]["record"];
+        let Some(id) = super::nonblank(&record["call_id"]) else {
+            return;
+        };
+        let failed = match record.pointer("/outcome/kind").and_then(Value::as_str) {
+            Some("failed") => true,
+            Some("completed") => false,
+            _ => return,
+        };
+        if !first_id(&mut self.terminal_records, value.get("id")) {
+            return;
+        }
+        self.terminals.push(Terminal {
+            id: id.to_owned(),
+            run: super::nonblank(&value["payload"]["run_id"]).map(str::to_owned),
+            failed,
+        });
+    }
+
+    fn failed_terminal_calls(&self) -> HashSet<usize> {
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, call) in self.raw_paths.iter().enumerate() {
+            if let Some(id) = call
+                .terminal_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+            {
+                by_id.entry(id).or_default().push(index);
+            }
+        }
+        let mut outcomes: HashMap<usize, (bool, bool, bool)> = HashMap::new();
+        for terminal in &self.terminals {
+            let Some(candidates) = by_id.get(terminal.id.as_str()) else {
+                continue;
+            };
+            let mut matches = candidates.iter().copied().filter(|&index| {
+                let run = self.raw_paths[index].run.as_deref();
+                match (run, terminal.run.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+            });
+            match (matches.next(), matches.next()) {
+                (Some(index), None) => {
+                    let entry = outcomes.entry(index).or_default();
+                    if terminal.failed {
+                        entry.0 = true;
+                    } else {
+                        entry.1 = true;
+                    }
+                }
+                (Some(first), Some(second)) => {
+                    for index in [first, second].into_iter().chain(matches) {
+                        outcomes.entry(index).or_default().2 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        outcomes
+            .into_iter()
+            .filter_map(|(index, (failed, completed, ambiguous))| {
+                (failed && !completed && !ambiguous).then_some(index)
+            })
+            .collect()
+    }
+
+    fn collect_paths(&mut self, call: &Value, run: Option<&Value>) {
         let id = call
             .get("call_id")
             .or_else(|| call.get("id"))
@@ -579,8 +682,12 @@ impl Projection {
             .map(str::to_owned);
         let mut paths = Vec::new();
         collect_call_paths(call, &mut paths);
-        self.raw_paths
-            .extend(paths.into_iter().map(|path| (id.clone(), path)));
+        self.raw_paths.push(RawCall {
+            id,
+            terminal_id: super::nonblank(&call["call_id"]).map(str::to_owned),
+            run: run.and_then(super::nonblank).map(str::to_owned),
+            paths,
+        });
     }
 
     fn message(&mut self, role: Role, text: &str, ts: Option<DateTime<Utc>>) {
@@ -1379,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn windowed_sessions_keep_last_native_workspace_and_both_write_families() {
+    fn windowed_sessions_keep_last_native_workspace_and_committed_writes() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = |sequence, cwd| {
             record(
@@ -1398,7 +1505,7 @@ mod tests {
             run(
                 3,
                 json!({"kind":"assistant_tool_calls_committed","tool_calls":[
-                {"name":"edit_file","args":{"file_path":"edit  "},"call_id":"edit"}]}),
+                {"name":"edit_file","args":{"file_path":"edit  ","targetPath":"sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 "},"call_id":"edit"}]}),
             ),
             run(
                 4,
@@ -1429,6 +1536,158 @@ mod tests {
             );
             assert!(!session.compacted_prefix);
         }
+    }
+
+    // The 1.0.3 receipts preserve selected native fields. The surrounding
+    // envelopes here are synthetic and follow the complete 1.4.24 fixture.
+    fn receipt_records(receipt: &str) -> Vec<Value> {
+        let receipt: Value = serde_json::from_str(receipt).unwrap();
+        receipt["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let sequence = i as u64 + 2;
+                let payload_type = item["payload_type"].as_str().unwrap();
+                if payload_type == "runtime.session" {
+                    run(sequence, item["event"].clone())
+                } else {
+                    record(
+                        sequence,
+                        payload_type,
+                        json!({
+                            "kind":"tool_batch_effect", "run_id":"run-1", "record":item["record"]
+                        }),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn captured_muse_103_failed_and_successful_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, receipt, expected) in [
+            (
+                "success",
+                include_str!("../../tests/fixtures/muse/muse-1.0.3-linux-receipts/success.json"),
+                vec!["sample.txt"],
+            ),
+            (
+                "failed",
+                include_str!("../../tests/fixtures/muse/muse-1.0.3-linux-receipts/failed.json"),
+                vec![],
+            ),
+        ] {
+            let mut records = vec![intent(1, "prompt", "test")];
+            let mut captured = receipt_records(receipt);
+            // Place the terminal in the omitted middle of a forced window.
+            captured.insert(
+                2,
+                run(20, json!({"kind":"padding", "text":"x".repeat(5000)})),
+            );
+            records.extend(captured);
+            records.push(intent(30, "end", "done"));
+            let path = write(directory.path(), &format!("{name}/session.jsonl"), &records);
+            for window in [None, Some((300, 300, 300))] {
+                crate::util::TEST_WINDOW.with(|w| w.set(window));
+                let session = Muse::default().parse(&path).unwrap();
+                crate::util::TEST_WINDOW.with(|w| w.set(None));
+                assert_eq!(session.operational_edited_paths, expected, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_terminal_matching_is_scoped_and_conservative() {
+        let directory = tempfile::tempdir().unwrap();
+        let call = |seq, id: &str, path: &str, run_id: Option<&str>| {
+            let mut v = run(
+                seq,
+                json!({"kind":"assistant_tool_calls_committed", "tool_calls":[
+                    {"call_id":id, "name":"edit_file", "args":{"path":path}}
+                ]}),
+            );
+            v["payload"]["run_id"] = json!(run_id);
+            v
+        };
+        let terminal = |seq, id: &str, run_id: Option<&str>, outcome: &str| {
+            record(
+                seq,
+                "tool_batch.effect.terminal",
+                json!({"kind":"tool_batch_effect", "run_id":run_id,
+                "record":{"kind":"terminal", "call_id":id, "outcome":{"kind":outcome}}}),
+            )
+        };
+        let mut foreign = terminal(1, "foreign", Some("run-1"), "failed");
+        foreign["stream"]["id"] = json!("foreign");
+        let mut no_call_id = call(30, "unused", "missing-id-survives", Some("run-1"));
+        no_call_id["payload"]["event"]["tool_calls"][0]["id"] = json!("item-id");
+        no_call_id["payload"]["event"]["tool_calls"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("call_id");
+        let records = vec![
+            foreign,
+            intent(2, "prompt", "test"),
+            no_call_id,
+            terminal(31, "item-id", Some("run-1"), "failed"),
+            call(3, "bad", "shared", Some("run-1")),
+            terminal(4, "bad", Some("run-1"), "failed"),
+            call(5, "good", "shared", Some("run-1")),
+            call(6, "foreign", "foreign-survives", Some("run-1")),
+            call(7, "other-run", "other-run-survives", Some("run-1")),
+            terminal(8, "other-run", Some("run-2"), "failed"),
+            call(9, "ambiguous", "ambiguous-a", Some("run-1")),
+            call(10, "ambiguous", "ambiguous-b", Some("run-2")),
+            terminal(11, "ambiguous", None, "failed"),
+            call(12, "conflict", "conflict-survives", Some("run-1")),
+            terminal(13, "conflict", Some("run-1"), "failed"),
+            terminal(14, "conflict", Some("run-1"), "completed"),
+            call(15, "unknown", "unknown-survives", Some("run-1")),
+            terminal(16, "unknown", Some("run-1"), "cancelled"),
+            call(17, " ", "blank-survives", Some("run-1")),
+            terminal(18, " ", Some("run-1"), "failed"),
+            call(19, "duplicate", "duplicate-a", Some("run-1")),
+            call(20, "duplicate", "duplicate-b", Some("run-1")),
+            terminal(21, "duplicate", Some("run-1"), "failed"),
+            call(22, "missing-run", "unambiguous-failed", None),
+            terminal(23, "missing-run", Some("run-1"), "failed"),
+            call(26, "mixed", "mixed-a", Some("run-1")),
+            call(27, "mixed", "mixed-b", Some("run-2")),
+            terminal(28, "mixed", Some("run-1"), "failed"),
+            terminal(29, "mixed", None, "completed"),
+            call(24, "sibling", "repo/sibling.rs", Some("run-1")),
+            run(
+                25,
+                json!({"kind":"alternate_tool_call", "name":"edit_file", "args":{"path":"other/repo.rs"}}),
+            ),
+        ];
+        let path = write(directory.path(), "session-1/session.jsonl", &records);
+        let result = Muse::default()
+            .parse(&path)
+            .unwrap()
+            .operational_edited_paths;
+        assert_eq!(
+            result,
+            [
+                "missing-id-survives",
+                "shared",
+                "foreign-survives",
+                "other-run-survives",
+                "ambiguous-a",
+                "ambiguous-b",
+                "conflict-survives",
+                "unknown-survives",
+                "blank-survives",
+                "duplicate-a",
+                "duplicate-b",
+                "mixed-a",
+                "mixed-b",
+                "repo/sibling.rs"
+            ]
+        );
     }
 
     #[test]

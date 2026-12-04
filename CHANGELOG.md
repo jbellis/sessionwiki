@@ -6,6 +6,13 @@ semantic versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Muse operational edit candidates now exclude calls with a uniquely correlated
+  failed tool terminal, including the failure observed in Muse 1.0.3. The
+  unverified alternate `tool_call` substring fallback is removed. Calls without
+  a conclusive failure remain candidates; ambiguous terminal matches are kept.
+
 ## [0.34.30] - 2026-11-24
 
 ### Removed
