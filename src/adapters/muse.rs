@@ -640,8 +640,8 @@ impl Projection {
     fn failed_terminal_calls(&self) -> HashSet<usize> {
         // Each index stores a count and one candidate. A missing terminal run
         // matches the whole ID; a known run matches that run and missing-run
-        // calls. Mark ambiguous buckets once rather than revisiting their calls
-        // for every terminal.
+        // calls. Mark only ambiguous completions, which could conflict with
+        // a uniquely matched failure, without revisiting every matching call.
         type Id<'a> = (&'a str, &'a str);
         type Bucket<'a> = (&'a str, &'a str, Option<&'a str>);
         let mut totals: HashMap<Id<'_>, (usize, usize)> = HashMap::new();
@@ -669,8 +669,8 @@ impl Projection {
             bucket.0 += 1;
         }
         let mut outcomes: HashMap<usize, (bool, bool)> = HashMap::new();
-        let mut ambiguous_ids = HashSet::new();
-        let mut ambiguous_buckets = HashSet::new();
+        let mut ambiguous_completion_ids = HashSet::new();
+        let mut ambiguous_completion_buckets = HashSet::new();
         for terminal in &self.terminals {
             let id = terminal.id.as_str();
             let stream = terminal.stream.as_str();
@@ -695,14 +695,14 @@ impl Projection {
                 } else {
                     entry.1 = true;
                 }
-            } else if count > 1 {
+            } else if count > 1 && !terminal.failed {
                 match terminal.run.as_deref() {
                     None => {
-                        ambiguous_ids.insert((stream, id));
+                        ambiguous_completion_ids.insert((stream, id));
                     }
                     Some(run) => {
-                        ambiguous_buckets.insert((stream, id, Some(run)));
-                        ambiguous_buckets.insert((stream, id, None));
+                        ambiguous_completion_buckets.insert((stream, id, Some(run)));
+                        ambiguous_completion_buckets.insert((stream, id, None));
                     }
                 }
             }
@@ -715,8 +715,8 @@ impl Projection {
                 let stream = call.stream.as_deref().expect("indexed call has a stream");
                 (failed
                     && !completed
-                    && !ambiguous_ids.contains(&(stream, id))
-                    && !ambiguous_buckets.contains(&(stream, id, call.run.as_deref())))
+                    && !ambiguous_completion_ids.contains(&(stream, id))
+                    && !ambiguous_completion_buckets.contains(&(stream, id, call.run.as_deref())))
                 .then_some(index)
             })
             .collect()
@@ -1801,6 +1801,49 @@ mod tests {
             failed: true,
         });
         assert!(projection.failed_terminal_calls().is_empty());
+    }
+
+    #[test]
+    fn ambiguous_failures_do_not_undo_unique_failed_terminals() {
+        let make_call = |run: Option<&str>| RawCall {
+            stream: Some("session-1".into()),
+            id: Some("same".into()),
+            terminal_id: Some("same".into()),
+            run: run.map(str::to_owned),
+            paths: vec!["file".into()],
+        };
+        let make_terminal = |run: Option<&str>, failed| Terminal {
+            stream: "session-1".into(),
+            id: "same".into(),
+            run: run.map(str::to_owned),
+            failed,
+        };
+        for (ambiguous_failed, expected) in [(true, vec![0]), (false, vec![])] {
+            let projection = Projection {
+                raw_paths: vec![make_call(Some("run-a")), make_call(Some("run-b"))],
+                terminals: vec![
+                    make_terminal(Some("run-a"), true),
+                    make_terminal(None, ambiguous_failed),
+                ],
+                ..Projection::default()
+            };
+            let rejected = projection.failed_terminal_calls();
+            assert_eq!(rejected, expected.into_iter().collect());
+        }
+        // The missing-run call is uniquely matched by run-c, but a run-b
+        // terminal is ambiguous between that call and the run-b call.
+        for (ambiguous_failed, expected) in [(true, vec![1]), (false, vec![])] {
+            let projection = Projection {
+                raw_paths: vec![make_call(Some("run-b")), make_call(None)],
+                terminals: vec![
+                    make_terminal(Some("run-c"), true),
+                    make_terminal(Some("run-b"), ambiguous_failed),
+                ],
+                ..Projection::default()
+            };
+            let rejected = projection.failed_terminal_calls();
+            assert_eq!(rejected, expected.into_iter().collect());
+        }
     }
 
     #[test]
