@@ -10,6 +10,131 @@ semantic versioning once it reaches 1.0.
 
 - Expose per-adapter indexing progress through `sync_with_progress`, while
   keeping `sync_with` output unchanged.
+- DeepSeek Harness native sessions and explicitly configured dsh-acp bridge
+  sessions are indexed. Native versioned and compressed generations are read
+  as one session; file edits count after a successful tool result. Embedders
+  can select a profile with `Dsh::in_home`. This adds indexing and search,
+  not native resume support. Bridge file paths are resolved against the recorded
+  working directory, and non-completed tool outcomes are reported as errors
+  (#153, thanks @jbellis).
+
+### Changed
+
+- With DeepSeek Harness the supported-tool count is 17: the banners, the
+  social preview image and both READMEs say so, and the Korean README lists
+  DeepSeek Harness in its table.
+- The README shows the web UI as a four-screen gallery instead of one image
+  per section, puts the install commands in one table, and documents `doctor`.
+  The `scan` example and the terminal recording show the 0.34.29 output, and
+  the adapter example uses the current `discover` signature. The Korean README
+  gains the npm install and the `tokenizer`, `tool-output` and `doctor`
+  commands, and no longer links an image that does not exist.
+
+## [0.34.29] - 2026-12-04
+
+### Changed
+
+- The README banners and the social preview image said 11 supported tools;
+  they now say 16, matching the Supported tools table. The example `scan`
+  output and the archive size ratio in the README are now marked as June 2026
+  measurements, since both have changed on the same machine since.
+
+### Fixed
+
+- `scan` counted every subagent transcript as a session: 11,530 Claude Code
+  "sessions" on a machine whose index holds under a thousand, and every Codex
+  subagent rollout as well. Its SESSIONS column now counts sessions the way
+  `list` and `stats` do, and the summary line reports subagent transcripts
+  separately. Compressed Codex rollouts are judged by their first line too.
+
+### Maintenance
+
+- CI now builds, lints and tests on macOS as well as Linux. macOS-only test
+  failures used to surface only in the manual pre-release run on a Mac, as the
+  five fixed in #149 did.
+- The npm package declares its MCP Registry name,
+  `io.github.youdie006/sessionwiki`, so the server can be published to the
+  official MCP Registry.
+
+## [0.34.28] - 2026-12-03
+
+### Added
+
+- Antigravity IDE and agy CLI sessions are indexed (#132, thanks @jbellis and
+  @AlexZander85). sessionwiki reads the native transcripts under
+  `~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain`,
+  including explicit Gemini configuration homes. Stable conversation keys
+  deduplicate compact and full logs, and full-stream edit evidence survives
+  conversation windowing. Native summary metadata supplies titles, workspaces
+  and parent relationships. Tools still running when a transcript was written
+  stay pending.
+- Grok Build sessions are indexed (#141, thanks @jbellis). sessionwiki reads
+  each conversation under `~/.grok/sessions/<encoded cwd>/<session>/` (or
+  `$GROK_HOME/sessions`): messages, tool calls and results, the session title
+  and project, and the files `search_replace` changed, so `list`, `search`,
+  `trace` and `blame` cover Grok Build like the other tools. The reader was
+  written against sessions from Grok Build 1.0.92 on Linux. An edit counts
+  only after its result arrives without an error. The environment and skill
+  reminders Grok Build adds to a conversation are not indexed as your prompts.
+- Muse Code sessions are indexed (#142, thanks @jbellis). sessionwiki reads
+  Muse's session logs under `$XDG_DATA_HOME/muse/sessions` (default
+  `~/.local/share/muse/sessions`, on every OS), so its conversations, tool
+  calls and results appear in `list`, `search` and `show`, and the files its
+  edit tools changed appear in `trace` and `blame`. Active sessions are
+  searchable before they end. Embedders can read one installation with
+  `Muse::in_home` (Muse's configuration directory; a private home keeps its
+  sessions in `.data/muse/sessions`) or `Muse::in_sessions_root`. Verified
+  against Muse Code 1.4.24 on Linux. Muse support covers discovery, indexing
+  and reading; it does not add a native `resume` command.
+- Kimi Code sessions are indexed (#143, thanks @jbellis). sessionwiki reads
+  Kimi Code's `session_index.jsonl` and each listed session's `state.json` and
+  `agents/*/wire.jsonl` under `$KIMI_CODE_HOME` (default `~/.kimi-code`), so
+  `list`, `search`, `show` and `trace` cover your conversations, tool calls
+  and results, and the files Kimi's `Edit` and `Write` tools changed. Sessions
+  deleted or archived in Kimi Code are not indexed. The reader is checked
+  against a capture from Kimi Code 2.3.2 on Linux. Embedders can read another
+  installation with `KimiCode::in_home`. `resume` does not open Kimi Code
+  sessions.
+
+### Fixed
+
+- `show`, `brief` and the web viewer read an archived session from the index
+  even when its original path still exists, for every tool (#132). They used
+  to re-read the native path and fail when only part of it survived.
+
+## [0.34.27] - 2026-12-01
+
+### Changed
+
+- A running `sessionwiki mcp` server picks up an upgraded binary without a
+  restart (macOS and Linux; #147). An MCP client keeps its server for the whole
+  agent session, so after an upgrade every session started earlier kept
+  answering, and kept syncing, with the old build until someone restarted the
+  server by hand. Before answering each request, the server now checks the
+  executable it was started from; when that file was replaced and has not
+  changed for two seconds, the server re-executes it in the same process, so
+  the connection stays open, and the new build answers the request and tells
+  the client to re-read the tool list (the server now advertises
+  `tools.listChanged`). It waits while a background sync is writing the index
+  or while more requests are already queued, and a replacement that fails to
+  start leaves the running version answering. Set
+  `SESSIONWIKI_MCP_NO_RELOAD=1` to keep the running version. Servers started
+  from 0.34.26 or earlier need one more restart to get this behavior.
+
+### Fixed
+
+- Small plain session files decode invalid UTF-8 lossily and continue reading
+  subsequent records. File read errors still propagate.
+
+### Added
+
+- Shared session readers support concatenated `.zstd` frames, with explicit
+  opt-in helpers for concatenated `.zst` files. When a trailing frame is torn,
+  complete lines already decoded are kept and the final partial line is
+  discarded, including after a torn block that follows complete blocks of
+  the same frame, and a window of head and tail lines never repeats a line.
+  An empty `.zst` or `.zstd` file is an error. Existing `.zst` readers,
+  including Codex, read the first frame.
 
 ## [0.34.26] - 2026-11-24
 
