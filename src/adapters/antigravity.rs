@@ -476,7 +476,7 @@ fn read_summaries(db: &Path, id: Option<&str>) -> Result<HashMap<String, Summary
             if degraded.any() {
                 eprintln!("[antigravity] summary {id} has unavailable fields; existing indexed metadata preserved; fresh sessions use available fields");
             }
-            let project = uris.first().and_then(|s| file_uri(s)).unwrap_or_default();
+            let project = uris.iter().find_map(|s| file_uri(s)).unwrap_or_default();
             out.insert(
                 id,
                 Summary {

@@ -361,3 +361,35 @@ fn first_bounded_sync_does_not_admit_old_unindexed_rows_from_db_freshness() {
         .unwrap();
     assert_eq!(title, "Changed");
 }
+
+#[test]
+fn summary_uses_first_supported_local_workspace_uri() {
+    let _guard = INDEX_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("gemini");
+    let transcript = home.join("antigravity-cli/brain/s/transcript.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        include_str!("fixtures/antigravity/agy-1.0.14-linux.jsonl"),
+    )
+    .unwrap();
+    let db =
+        rusqlite::Connection::open(home.join("antigravity-cli/conversation_summaries.db")).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,workspace_uris TEXT,parent_conversation_id TEXT)").unwrap();
+    db.execute("INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)", rusqlite::params!["s", "Workspace title", r#"["vscode-remote://ssh-remote/example", "file:///work/first%20project", "file:///work/second"]"#, ""]).unwrap();
+    let adapter = Antigravity::cli_in_home(&home);
+    let key = adapter.store().unwrap().keys[0].0.clone();
+    let session = adapter.parse_key(&key).unwrap();
+    assert_eq!(session.raw_cwd.as_deref(), Some("/work/first project"));
+    assert_eq!(session.project, "/work/first project");
+    std::env::set_var("SESSIONWIKI_DATA", dir.path().join("index"));
+    let mut conn = index::open().unwrap();
+    index::sync_with(&mut conn, &[Box::new(adapter)], None).unwrap();
+    let project: String = conn
+        .query_row("SELECT project FROM files WHERE path=?1", [&key], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(project, "/work/first project");
+}
