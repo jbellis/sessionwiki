@@ -449,6 +449,7 @@ fn dsh_native_decodes_ids_and_acp_uses_its_file_header() {
         &[
             json!({"type":"session","version":2,"id":"ID/😀.ext","cwd":"/Dsh/Native ","createdAt":1,"delegationDepth":0,"isSeeded":false}),
             json!({"type":"tool/call","seq":1,"time":2,"data":{"callId":"x","name":"write","arguments":{"file_path":"dsh-edited ","content":"body"}}}),
+            json!({"type":"tool/result","seq":2,"time":3,"data":{"message":{"content":[{"type":"tool-result","toolCallId":"x","content":"done"}]}}}),
         ],
     );
     assert_eq!(native_id(&native, &dir).as_deref(), Some("ID/😀.ext"));

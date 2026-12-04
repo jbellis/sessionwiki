@@ -5,7 +5,10 @@ use super::super::{
     bounded_redacted_output, ok_or_flag, redacted_truncate, title_from_messages, Store,
 };
 use crate::model::{Message, Role, Session, ToolCall, ToolResult};
-use crate::util::{for_each_line, session_lines, short_id};
+use crate::util::{
+    for_each_line_concat_zstd as for_each_line, session_lines_concat_zstd as session_lines,
+    short_id,
+};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -146,7 +149,7 @@ fn regular_file(path: &Path) -> Result<Metadata> {
 /// A metadata fingerprint notices migrations even when generation files have
 /// identical sizes and mtimes. The high bit keeps this opaque token positive
 /// and outside chrono's timestamp range (scan must not invent an activity date).
-fn change_token(path: &Path, meta: &Metadata) -> Result<i64> {
+pub(super) fn change_token(path: &Path, meta: &Metadata) -> Result<i64> {
     let modified = meta.modified()?.duration_since(UNIX_EPOCH)?;
     let mut hash = 0xcbf29ce484222325u64;
     for b in path
@@ -307,6 +310,9 @@ pub(super) fn parse(key: &str) -> Result<Session> {
         let data = &row["data"];
         match kind {
             "user/message" => {
+                if data["source"]["kind"] == "plugin" {
+                    continue;
+                }
                 if human_title.is_none() && data["source"]["kind"] == "user" {
                     let text = text_content(&data["content"]);
                     if !text.trim().is_empty() {
@@ -382,7 +388,7 @@ pub(super) fn parse(key: &str) -> Result<Session> {
     } else {
         edits
             .into_iter()
-            .filter(|(id, _)| !failed.contains(id))
+            .filter(|(id, _)| results.contains(id) && !failed.contains(id))
             .map(|(_, e)| e)
             .collect()
     };
@@ -420,6 +426,7 @@ fn complete_edits(path: &Path) -> Result<Vec<String>> {
     let mut edits = Vec::new();
     let mut calls = HashSet::new();
     let mut failed = HashSet::new();
+    let mut completed = HashSet::new();
     let mut error = None;
     for_each_line(path, |raw| {
         if error.is_some() || raw.trim().is_empty() {
@@ -452,26 +459,28 @@ fn complete_edits(path: &Path) -> Result<Vec<String>> {
                             edits.push((id.to_owned(), edit));
                         }
                     }
-                    if kind == Some("tool/code-dispatch")
-                        && data["isError"] == true
-                        && calls.contains(id)
-                    {
-                        failed.insert(id.to_owned());
+                    if kind == Some("tool/code-dispatch") {
+                        if data["isError"] == true {
+                            failed.insert(id.to_owned());
+                        } else {
+                            completed.insert(id.to_owned());
+                        }
                     }
                 }
             }
             Some("tool/result") => {
                 if let Some(blocks) = data["message"]["content"].as_array() {
                     for block in blocks.iter().filter(|b| b["type"] == "tool-result") {
-                        if block["isError"] == true
-                            || data.get("error").is_some_and(|v| !v.is_null())
+                        if let Some(id) = block["toolCallId"]
+                            .as_str()
+                            .or_else(|| data["message"]["source"]["callId"].as_str())
                         {
-                            if let Some(id) = block["toolCallId"]
-                                .as_str()
-                                .or_else(|| data["message"]["source"]["callId"].as_str())
-                                .filter(|id| calls.contains(*id))
+                            if block["isError"] == true
+                                || data.get("error").is_some_and(|v| !v.is_null())
                             {
                                 failed.insert(id.to_owned());
+                            } else {
+                                completed.insert(id.to_owned());
                             }
                         }
                     }
@@ -490,7 +499,7 @@ fn complete_edits(path: &Path) -> Result<Vec<String>> {
     }
     Ok(edits
         .into_iter()
-        .filter(|(id, _)| !failed.contains(id))
+        .filter(|(id, _)| completed.contains(id) && !failed.contains(id))
         .map(|(_, edit)| edit)
         .collect())
 }
@@ -967,7 +976,8 @@ mod tests {
             let mut torn = bytes;
             torn.extend_from_slice(&[0x28, 0xb5]);
             fs::write(&path, torn).unwrap();
-            assert!(parse(dir.to_str().unwrap()).is_err());
+            let recovered = parse(dir.to_str().unwrap()).unwrap();
+            assert_eq!(recovered.messages[1].text, "appended answer");
             fs::remove_file(&path).unwrap();
         }
     }
@@ -1228,5 +1238,37 @@ mod tests {
         if actually_denied {
             assert!(store.had_error);
         }
+    }
+    #[test]
+    fn unmatched_edit_is_not_applied() {
+        let (_temp, dir, header) = fixture("unmatched");
+        write_rows(
+            &dir.join("session.v2.jsonl"),
+            &[
+                header,
+                call(
+                    1,
+                    "c",
+                    "write",
+                    json!({"file_path":"/work/unmatched.rs","content":"x"}),
+                ),
+            ],
+        );
+        let session = parsed(&dir);
+        assert!(session.operational_edited_paths.is_empty());
+    }
+
+    #[test]
+    fn conflicting_sequence_is_rejected_but_identical_duplicate_is_ignored() {
+        let (_temp, dir, header) = fixture("sequence");
+        let row = user(1, "first");
+        let file = dir.join("session.v2.jsonl");
+        write_rows(&file, &[header.clone(), row.clone(), row.clone()]);
+        assert_eq!(parsed(&dir).messages.len(), 1);
+        write_rows(&file, &[header, row, user(1, "different")]);
+        assert!(parse(dir.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting native event sequence"));
     }
 }

@@ -311,7 +311,7 @@ one feature that touches an LLM is `summarize`, and it does so by running a CLI
 | Grok Build | `$GROK_HOME/sessions/<encoded-cwd>/<id>/chat_history.jsonl` (default `~/.grok`) | supported |
 | Muse Code | `$XDG_DATA_HOME/muse/sessions/YYYY/MM/DD/<id>/session.jsonl` (default `~/.local/share`) | supported |
 | DeepSeek Harness | `$DSH_HOME/sessions/` (default `~/.dsh`), versioned JSONL logs including compressed generations | supported |
-| dsh-acp bridge | `$DSH_ACP_DATA_DIR/sessions/<id>.json` (default `.dsh-acp` in the current directory) | supported |
+| dsh-acp bridge | `$DSH_ACP_DATA_DIR/sessions/<id>.json` when explicitly configured | supported |
 | Cline, Roo Code, Kilo Code | VS Code `globalStorage/<ext>/tasks/<id>/` (one parser, three tools) | supported |
 | gajae-code (& Pi) | `~/.gjc/agent/sessions/**/*.jsonl` | supported |
 | Continue | `~/.continue/sessions/*.json` | supported |

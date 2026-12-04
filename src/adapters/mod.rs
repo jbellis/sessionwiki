@@ -89,6 +89,18 @@ pub(crate) fn ok_or_flag<T, E>(r: std::result::Result<T, E>, had_error: &mut boo
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnavailableMetadata {
+    pub title: bool,
+    pub project: bool,
+    pub subagent: bool,
+}
+impl UnavailableMetadata {
+    pub fn any(self) -> bool {
+        self.title || self.project || self.subagent
+    }
+}
+
 pub trait Adapter {
     /// Literal harness identity, when it can be resolved from the key or source.
     fn native_id(&self, _key: &str) -> Option<String> {
@@ -103,6 +115,11 @@ pub trait Adapter {
     /// Parse one session file. Must never panic on malformed input;
     /// skip bad lines and return what could be read.
     fn parse(&self, path: &Path) -> Result<Session>;
+    /// Whether a discovered file is a subagent transcript, judged without a
+    /// full parse, so `scan` counts sessions the way `list` and `stats` do.
+    fn is_subagent_file(&self, _path: &Path) -> bool {
+        false
+    }
     /// A shared store (many sessions in one database) for tools that do not use
     /// one file per session. When `Some`, the indexer uses it instead of
     /// `discover`/`parse`. Default `None` = ordinary file-per-session adapter.
@@ -114,9 +131,20 @@ pub trait Adapter {
     fn parse_key(&self, _key: &str) -> Result<Session> {
         anyhow::bail!("this adapter is not a shared store")
     }
+    /// Fields whose stored values should survive temporarily unavailable metadata.
+    fn unavailable_metadata(&self, _key: &str) -> UnavailableMetadata {
+        UnavailableMetadata::default()
+    }
+    /// Most recent timestamp relevant to bounded-sync eligibility. Shared metadata
+    /// freshness may be included for already-indexed keys without backfilling old
+    /// unindexed conversations. Defaults to real per-key activity.
+    fn sync_activity_at(&self, key: &str, already_indexed: bool) -> Option<DateTime<Utc>> {
+        let _ = already_indexed;
+        self.modified_at(key)
+    }
     /// Actual last activity time for a shared-store key, independent of its
-    /// opaque change-token. Bounded sync compares this time to its cutoff and
-    /// `scan` uses it for the store's time span. Keep this metadata-only; it
+    /// opaque change-token. The default bounded-sync hook and
+    /// `scan` use it for the store's time span. Keep this metadata-only; it
     /// must not parse the conversation. `None` preserves the legacy token
     /// interpretation for adapters whose tokens already encode timestamps.
     fn modified_at(&self, _key: &str) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -172,7 +200,7 @@ pub(crate) fn root_scope(root: Option<&Path>) -> Option<String> {
 }
 
 pub fn all() -> Vec<Box<dyn Adapter>> {
-    vec![
+    let mut adapters: Vec<Box<dyn Adapter>> = vec![
         Box::new(ClaudeCode::default()),
         Box::new(Codex::default()),
         Box::new(Codex::archived()),
@@ -185,7 +213,6 @@ pub fn all() -> Vec<Box<dyn Adapter>> {
         Box::new(KimiCode::default()),
         Box::new(GrokBuild::default()),
         Box::new(Dsh::default()),
-        Box::new(Dsh::acp_default()),
         Box::new(cline::Cline),
         Box::new(cline::RooCode),
         Box::new(cline::KiloCode),
@@ -194,7 +221,12 @@ pub fn all() -> Vec<Box<dyn Adapter>> {
         Box::new(gptme::Gptme),
         Box::new(aider::Aider::default()),
         Box::new(prodex::Prodex),
-    ]
+    ];
+    let acp = Dsh::acp_default();
+    if acp.root().is_some() {
+        adapters.push(Box::new(acp));
+    }
+    adapters
 }
 
 pub fn by_name(name: &str) -> Option<Box<dyn Adapter>> {
@@ -244,7 +276,8 @@ pub fn report(adapter: &dyn Adapter) -> Option<StoreReport> {
         return Some(StoreReport {
             tool: adapter.name(),
             root,
-            files: store.keys.len(),
+            sessions: store.keys.len(),
+            subagents: 0,
             bytes,
             oldest,
             newest,
@@ -257,10 +290,14 @@ pub fn report(adapter: &dyn Adapter) -> Option<StoreReport> {
     let mut bytes: u64 = 0;
     let mut oldest: Option<DateTime<Utc>> = None;
     let mut newest: Option<DateTime<Utc>> = None;
-    let mut count = 0usize;
+    let (mut sessions, mut subagents) = (0usize, 0usize);
     for f in &files {
         let Ok(meta) = f.metadata() else { continue };
-        count += 1;
+        if adapter.is_subagent_file(f) {
+            subagents += 1;
+        } else {
+            sessions += 1;
+        }
         bytes += meta.len();
         if let Ok(modified) = meta.modified() {
             let t: DateTime<Utc> = modified.into();
@@ -272,13 +309,14 @@ pub fn report(adapter: &dyn Adapter) -> Option<StoreReport> {
             }
         }
     }
-    if count == 0 {
+    if sessions + subagents == 0 {
         return None; // root exists but holds no session files
     }
     Some(StoreReport {
         tool: adapter.name(),
         root,
-        files: count,
+        sessions,
+        subagents,
         bytes,
         oldest,
         newest,

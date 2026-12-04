@@ -438,7 +438,15 @@ impl Adapter for KimiCode {
         }
         let compacted_prefix = evidence.compacted_prefix;
         let mut touched = evidence.applied();
-        for sub_wire in super::nested_jsonl(&path.join("agents"))?
+        let agents = path.join("agents");
+        anyhow::ensure!(
+            agents
+                .symlink_metadata()
+                .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |m| m.is_dir()),
+            "incomplete Kimi agents listing {}",
+            agents.display()
+        );
+        for sub_wire in super::nested_jsonl(&agents)?
             .into_iter()
             .filter(|p| *p != wire)
         {
@@ -566,7 +574,12 @@ fn session_files(path: &Path, had_error: &mut bool) -> Vec<PathBuf> {
     if !wire.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
         track_file(&wire, &mut files, had_error);
     }
-    match super::nested_jsonl(&path.join("agents")) {
+    let agents = path.join("agents");
+    if agents.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        *had_error = true;
+        return files;
+    }
+    match super::nested_jsonl(&agents) {
         Ok(wires) => files.extend(wires),
         Err(_) => *had_error = true,
     }
@@ -1288,5 +1301,88 @@ mod tests {
         touched.sort();
         assert_eq!(touched, vec!["main.rs", "sub.rs"]);
         assert!(!session.messages.iter().any(|m| m.text == "subagent text"));
+    }
+    #[test]
+    fn edits_resolve_relative_paths_and_skip_failed_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let call = |id: &str, name: &str, args: Value, display: Value| {
+            event(
+                json!({"type":"tool.call","toolCallId":id,"name":name,"args":args,"display":display}),
+            )
+        };
+        let done = |id: &str, error: bool| {
+            event(
+                json!({"type":"tool.result","toolCallId":id,"result":{"output":"x","isError":error}}),
+            )
+        };
+        let path = fixture(
+            tmp.path(),
+            "session-edits",
+            json!({"cwd":"/repo"}),
+            &[
+                prompt("edit"),
+                // The display path is the resolved one; args keep the model's.
+                call(
+                    "shown",
+                    "Edit",
+                    json!({"path":"a.txt","old_string":"x","new_string":"y"}),
+                    json!({"kind":"file_io","operation":"edit","path":"/elsewhere/a.txt"}),
+                ),
+                done("shown", false),
+                // Without display data, a relative path belongs to the cwd.
+                call(
+                    "joined",
+                    "Write",
+                    json!({"path":"b.txt","content":"new file"}),
+                    Value::Null,
+                ),
+                done("joined", false),
+                call(
+                    "absolute",
+                    "Write",
+                    json!({"path":"/abs/c.txt","content":"c"}),
+                    Value::Null,
+                ),
+                done("absolute", false),
+                call(
+                    "failed",
+                    "Edit",
+                    json!({"path":"d.txt","new_string":"z"}),
+                    Value::Null,
+                ),
+                done("failed", true),
+                call(
+                    "pending",
+                    "Edit",
+                    json!({"path":"e.txt","new_string":"z"}),
+                    Value::Null,
+                ),
+            ],
+        );
+        let session = KimiCode::in_home(tmp.path()).parse(&path).unwrap();
+        assert_eq!(
+            session.operational_edited_paths,
+            ["a.txt", "b.txt", "/abs/c.txt"]
+        );
+    }
+    #[test]
+    fn incomplete_agents_listing_marks_discovery_and_rejects_partial_parse() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(
+            temp.path(),
+            "session",
+            json!({}),
+            &[prompt("Readable main wire")],
+        );
+        index(temp.path(), &[entry(&path)]);
+        fs::copy(path.join("agents/main/wire.jsonl"), path.join("wire.jsonl")).unwrap();
+        fs::remove_dir_all(path.join("agents")).unwrap();
+        // ENOTDIR exercises the read_dir failure path even when tests run as
+        // root, where chmod(000) would still allow the listing.
+        fs::write(path.join("agents"), "not a directory").unwrap();
+        let adapter = KimiCode::in_home(temp.path());
+        assert!(adapter.store().unwrap().had_error);
+        let error = adapter.parse(&path).unwrap_err();
+        assert!(error.to_string().contains("incomplete Kimi agents listing"));
     }
 }

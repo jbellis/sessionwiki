@@ -105,3 +105,48 @@ fn a_row_this_version_parsed_is_not_marked_again() {
     let conn = index::open().unwrap();
     assert_ne!(mtime(&conn, &chat.to_string_lossy()), -1);
 }
+
+#[test]
+fn native_projection_repairs_only_stale_live_rows_and_old_rewrites() {
+    let _env = INDEX_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("SESSIONWIKI_DATA", dir.path());
+    let conn = index::open().unwrap();
+    for (path, tool, reader, archived) in [
+        ("/agy", "antigravity", 4, false),
+        ("/agy-cli", "antigravity-cli", 4, false),
+        ("/dsh", "dsh", 4, false),
+        ("/grok", "grok-build", 4, false),
+        ("/muse", "muse", 4, false),
+        ("/codex", "codex", 4, false),
+        ("/archived", "grok-build", 4, true),
+        ("/current", "grok-build", index::READER, false),
+    ] {
+        conn.execute("INSERT INTO files(path, mtime, size, session_id, tool, project, title, msg_count, kind, reader, archived_at) VALUES (?1, 9, 9, ?1, ?2, '/p', 't', 1, 'main', ?3, ?4)", params![path, tool, reader, if archived { Some("2026-01-01") } else { None }]).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO messages(session_id, role, text) VALUES ('/archived', 'user', 'kept')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let conn = index::open().unwrap();
+    for path in ["/agy", "/agy-cli", "/dsh", "/grok"] {
+        assert_eq!(mtime(&conn, path), -1, "{path}");
+    }
+    for path in ["/muse", "/codex", "/archived", "/current"] {
+        assert_eq!(mtime(&conn, path), 9, "{path}");
+    }
+    conn.execute(
+        "UPDATE files SET mtime=9, size=9, reader=4 WHERE path='/grok'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let conn = index::open().unwrap();
+    assert_eq!(
+        mtime(&conn, "/grok"),
+        -1,
+        "old writer must be repaired again"
+    );
+}

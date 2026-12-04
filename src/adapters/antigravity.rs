@@ -1,7 +1,7 @@
 //! Antigravity IDE and agy CLI native JSONL histories.
 use super::{
     bounded_redacted_output, parse_ts, redacted_truncate, root_scope, title_from_messages, Adapter,
-    Discovered, Store,
+    Discovered, Store, UnavailableMetadata,
 };
 use crate::model::{Message, Role, Session, ToolCall, ToolResult};
 use crate::util::{canonicalize_as_recorded, short_id};
@@ -9,13 +9,14 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
+
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Antigravity {
     home: Option<PathBuf>,
     variant: &'static str,
+    degraded: std::sync::Arc<std::sync::Mutex<HashMap<String, UnavailableMetadata>>>,
     summaries: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<Summary>>>>,
 }
 impl Default for Antigravity {
@@ -27,6 +28,7 @@ impl Antigravity {
     pub fn ide() -> Self {
         Self {
             home: None,
+            degraded: Default::default(),
             variant: "antigravity",
             summaries: Default::default(),
         }
@@ -34,6 +36,7 @@ impl Antigravity {
     pub fn cli() -> Self {
         Self {
             home: None,
+            degraded: Default::default(),
             variant: "antigravity-cli",
             summaries: Default::default(),
         }
@@ -89,48 +92,75 @@ fn sources(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 fn preferred(dir: &Path) -> Result<PathBuf> {
-    let mut best: Option<(PathBuf, Option<u64>, std::time::SystemTime)> = None;
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Coverage {
+        last_step: Option<u64>,
+        terminal_steps: usize,
+        full: bool,
+    }
+    let mut best: Option<(PathBuf, Coverage)> = None;
     for path in sources(dir)? {
-        let metadata = path.metadata()?;
-        if metadata.len() == 0 {
+        if path.metadata()?.len() == 0 {
             continue;
         }
-        // Full logs retain richer output, but can lag behind the compact log
-        // during a live conversation. Prefer coverage before format, retaining
-        // the FILES order (full first) when both reach the same native step.
+        // Prefer coverage, then completion, then richer full output. Compact
+        // logs normally flush slightly later even when their state is identical.
         let mut last_step = None;
+        let mut terminal_steps = 0;
         crate::util::for_each_line(&path, |line| {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if let Some(step) = record_id(&v) {
                     last_step = Some(last_step.map_or(step, |old: u64| old.max(step)));
                 }
+                if matches!(
+                    v.get("status").and_then(Value::as_str),
+                    Some("DONE" | "ERROR" | "FAILED" | "CANCELLED")
+                ) {
+                    terminal_steps += 1;
+                }
             }
         })?;
-        let modified = metadata.modified()?;
-        let newer =
-            best.as_ref()
-                .is_none_or(|(_, old_step, old_modified)| match (*old_step, last_step) {
-                    (Some(old), Some(new)) => new > old,
-                    _ => modified > *old_modified,
-                });
+        let score = Coverage {
+            last_step,
+            terminal_steps,
+            full: path
+                .file_name()
+                .is_some_and(|n| n == "transcript_full.jsonl"),
+        };
+        let newer = best.as_ref().is_none_or(|(_, old)| score > *old);
         if newer {
-            best = Some((path, last_step, modified));
+            best = Some((path, score));
         }
     }
-    best.map(|(path, _, _)| path)
+    best.map(|(path, _)| path)
         .with_context(|| format!("no readable transcript in {}", dir.display()))
 }
+struct Token(u64);
+impl Token {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        for b in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 fn change_token(files: &[PathBuf]) -> Result<i64> {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut h = Token::new();
     for path in files {
-        path.file_name().hash(&mut h);
+        h.bytes(path.as_os_str().as_encoded_bytes());
         let m = path.metadata()?;
-        m.len().hash(&mut h);
-        m.modified()?
+        h.bytes(&m.len().to_le_bytes());
+        let nanos = m
+            .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos()
-            .hash(&mut h);
+            .as_nanos();
+        h.bytes(&nanos.to_le_bytes());
     }
     Ok(((h.finish() & ((1 << 62) - 1)) | (1 << 62)) as i64)
 }
@@ -174,19 +204,15 @@ impl Adapter for Antigravity {
         let mut keys = Vec::new();
         let mut files = Vec::new();
         let mut had_error = false;
-        let summaries =
-            match read_summaries(&root.parent()?.join("conversation_summaries.db"), None) {
-                Ok(summaries) => summaries,
-                Err(_) => {
-                    // A transient metadata failure must not replace indexed titles,
-                    // workspaces or parent relationships with transcript fallbacks.
-                    return Some(Store {
-                        keys,
-                        files,
-                        had_error: true,
-                    });
-                }
-            };
+        let db = root.parent()?.join("conversation_summaries.db");
+        let (summaries, whole_failure) = match read_summaries(&db, None) {
+            Ok(rows) => (rows, false),
+            Err(e) => {
+                eprintln!("[antigravity] summary DB {} failed: {e:#}; existing indexed metadata preserved; new conversations indexed with transcript metadata", db.display());
+                (HashMap::new(), true)
+            }
+        };
+        let mut degraded = HashMap::new();
         let mut cache = HashMap::new();
         match std::fs::read_dir(&root) {
             Err(_) => had_error = true,
@@ -216,9 +242,33 @@ impl Adapter for Antigravity {
                                 .and_then(|n| n.to_str())
                                 .and_then(|id| summaries.get(id))
                                 .cloned();
-                            let mut h = std::collections::hash_map::DefaultHasher::new();
-                            token.hash(&mut h);
-                            summary.hash(&mut h);
+                            let unavailable = if whole_failure {
+                                UnavailableMetadata {
+                                    title: true,
+                                    project: true,
+                                    subagent: true,
+                                }
+                            } else {
+                                summary.as_ref().map(|s| s.degraded).unwrap_or_default()
+                            };
+                            degraded.insert(key.clone(), unavailable);
+                            let mut h = Token::new();
+                            h.bytes(&[
+                                u8::from(unavailable.title),
+                                u8::from(unavailable.project),
+                                u8::from(unavailable.subagent),
+                            ]);
+                            h.bytes(&token.to_le_bytes());
+                            h.bytes(&[u8::from(summary.is_some())]);
+                            if let Some(s) = &summary {
+                                for field in [&s.title, &s.project, &s.parent] {
+                                    h.bytes(field.as_bytes());
+                                }
+                                h.bytes(&[u8::from(s.updated.is_some())]);
+                                if let Some(t) = s.updated {
+                                    h.bytes(&t.timestamp_millis().to_le_bytes());
+                                }
+                            }
                             let token = ((h.finish() & ((1 << 62) - 1)) | (1 << 62)) as i64;
                             cache.insert(key.clone(), summary);
                             keys.push((key, token));
@@ -230,6 +280,7 @@ impl Adapter for Antigravity {
                 }
             }
         }
+        *self.degraded.lock().unwrap_or_else(|e| e.into_inner()) = degraded;
         keys.sort();
         *self.summaries.lock().unwrap_or_else(|e| e.into_inner()) = cache;
         Some(Store {
@@ -238,6 +289,14 @@ impl Adapter for Antigravity {
             had_error,
         })
     }
+    fn unavailable_metadata(&self, key: &str) -> UnavailableMetadata {
+        self.degraded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    }
     fn modified_at(&self, key: &str) -> Option<DateTime<Utc>> {
         let log_time = sources(Path::new(key))
             .ok()?
@@ -245,21 +304,24 @@ impl Adapter for Antigravity {
             .filter_map(|p| p.metadata().ok()?.modified().ok())
             .max()
             .map(DateTime::<Utc>::from);
+        log_time
+            .into_iter()
+            .chain(self.summary(key).and_then(|s| s.updated))
+            .max()
+    }
+    fn sync_activity_at(&self, key: &str, already_indexed: bool) -> Option<DateTime<Utc>> {
+        if !already_indexed {
+            return self.modified_at(key);
+        }
         let db = Path::new(key)
             .parent()?
             .parent()?
             .join("conversation_summaries.db");
-        let metadata_time = [db.clone(), PathBuf::from(format!("{}-wal", db.display()))]
+        [db.clone(), PathBuf::from(format!("{}-wal", db.display()))]
             .iter()
             .filter_map(|p| p.metadata().ok()?.modified().ok())
-            .max()
-            .map(DateTime::<Utc>::from);
-        log_time
-            .into_iter()
-            .chain(self.summary(key).and_then(|s| s.updated))
-            // Row timestamps need not advance on metadata edits or deletion.
-            // Database freshness affects eligibility, never the per-row token.
-            .chain(metadata_time)
+            .map(DateTime::<Utc>::from)
+            .chain(self.modified_at(key))
             .max()
     }
     fn parse_key(&self, key: &str) -> Result<Session> {
@@ -270,22 +332,22 @@ impl Adapter for Antigravity {
         if path.is_dir() {
             return self.parse_key(&path.to_string_lossy());
         }
-        let dir = conversation_dir(path).context("invalid Antigravity log path")?;
+        let parent = path.parent().context("transcript has no parent")?;
+        let dir = if parent.file_name().is_some_and(|n| n == "logs") {
+            parent
+                .parent()
+                .and_then(Path::parent)
+                .context("invalid Antigravity log path")?
+        } else {
+            parent
+        };
         let key = dir.to_string_lossy();
         Ok(self.with_summary(parse_transcript(path, &key)?, &key))
     }
 }
-fn conversation_dir(path: &Path) -> Option<&Path> {
-    let parent = path.parent()?;
-    if parent.ends_with(".system_generated/logs") {
-        parent.parent()?.parent()
-    } else {
-        Some(parent)
-    }
-}
-
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug)]
 struct Summary {
+    degraded: UnavailableMetadata,
     title: String,
     project: String,
     parent: String,
@@ -329,30 +391,30 @@ fn read_summaries(db: &Path, id: Option<&str>) -> Result<HashMap<String, Summary
         Err(e) => return Err(e.into()),
     }
     let read = |conn: Connection| -> Result<HashMap<String, Summary>> {
-        let has_parent = conn
+        let columns = conn
             .prepare("PRAGMA table_info(conversation_summaries)")?
             .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|s| s == "parent_conversation_id");
-        let has_updated = conn
-            .prepare("PRAGMA table_info(conversation_summaries)")?
-            .query_map([], |r| r.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|s| s == "last_modified_time");
-        let updated = if has_updated {
-            "last_modified_time"
-        } else {
-            "NULL"
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            columns.iter().any(|c| c == "conversation_id"),
+            "missing conversation_summaries/conversation_id"
+        );
+        let projection = |name: &str| {
+            if columns.iter().any(|c| c == name) {
+                name.to_owned()
+            } else {
+                "NULL".to_owned()
+            }
         };
-        let parent = if has_parent {
-            "parent_conversation_id"
-        } else {
-            "''"
-        };
+        let title = projection("title");
+        let workspace = projection("workspace_uris");
+        let parent = projection("parent_conversation_id");
+        let updated = projection("last_modified_time");
+        let missing_title = title == "NULL";
+        let missing_project = workspace == "NULL";
+        let missing_parent = parent == "NULL";
         let mut stmt = conn.prepare(&format!(
-            "SELECT conversation_id,title,workspace_uris,{parent},{updated} FROM conversation_summaries {}",
+            "SELECT conversation_id,{title},{workspace},{parent},{updated} FROM conversation_summaries {}",
             if id.is_some() {
                 "WHERE conversation_id=?1"
             } else {
@@ -361,16 +423,28 @@ fn read_summaries(db: &Path, id: Option<&str>) -> Result<HashMap<String, Summary
         ))?;
         let rows = stmt.query_map([id], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                r.get::<_, String>(0).ok(),
+                r.get::<_, Option<String>>(1),
+                r.get::<_, Option<String>>(2),
+                r.get::<_, Option<String>>(3),
                 r.get::<_, rusqlite::types::Value>(4)?,
             ))
         })?;
         let mut out = HashMap::new();
         for row in rows {
             let (id, title, uris, parent, updated) = row?;
+            let Some(id) = id else {
+                eprintln!("[antigravity] skipped summary with invalid ID");
+                anyhow::bail!("undecodable summary row ID; metadata cannot be attributed safely");
+            };
+            let mut degraded = UnavailableMetadata {
+                title: missing_title || title.is_err(),
+                project: missing_project || uris.is_err(),
+                subagent: missing_parent || parent.is_err(),
+            };
+            let title = title.ok().flatten().unwrap_or_default();
+            let uris = uris.ok().flatten().unwrap_or_default();
+            let parent = parent.ok().flatten().unwrap_or_default();
             let updated = match updated {
                 rusqlite::types::Value::Text(s) => {
                     parse_ts(&s.replacen(' ', "T", 1)).or_else(|| {
@@ -388,11 +462,25 @@ fn read_summaries(db: &Path, id: Option<&str>) -> Result<HashMap<String, Summary
                 }
                 _ => None,
             };
-            let uris: Vec<String> = serde_json::from_str(&uris).unwrap_or_default();
-            let project = uris.iter().find_map(|s| file_uri(s)).unwrap_or_default();
+            let uris: Vec<String> = if uris.trim().is_empty() {
+                Vec::new()
+            } else {
+                match serde_json::from_str(&uris) {
+                    Ok(uris) => uris,
+                    Err(_) => {
+                        degraded.project = true;
+                        Vec::new()
+                    }
+                }
+            };
+            if degraded.any() {
+                eprintln!("[antigravity] summary {id} has unavailable fields; existing indexed metadata preserved; fresh sessions use available fields");
+            }
+            let project = uris.first().and_then(|s| file_uri(s)).unwrap_or_default();
             out.insert(
                 id,
                 Summary {
+                    degraded,
                     title,
                     project,
                     parent,
@@ -407,6 +495,15 @@ fn read_summaries(db: &Path, id: Option<&str>) -> Result<HashMap<String, Summary
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?)
 }
+fn conversation_dir(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if parent.ends_with(".system_generated/logs") {
+        parent.parent()?.parent()
+    } else {
+        Some(parent)
+    }
+}
+
 fn file_uri(uri: &str) -> Option<String> {
     let path = uri.strip_prefix("file://")?;
     let path = path.strip_prefix("localhost").unwrap_or(path);
@@ -466,6 +563,88 @@ fn stamp(v: &Value) -> Option<DateTime<Utc>> {
 fn kind(v: &Value) -> &str {
     v.get("type").and_then(Value::as_str).unwrap_or("")
 }
+// Sort indexed entries within their original slots; missing indices retain line order.
+fn order_steps(steps: &mut [Value]) {
+    let mut ordered: Vec<Value> = steps
+        .iter()
+        .filter(|v| record_id(v).is_some())
+        .cloned()
+        .collect();
+    ordered.sort_by_key(record_id);
+    let mut ordered = ordered.into_iter();
+    for step in steps {
+        if record_id(step).is_some() {
+            *step = ordered.next().unwrap();
+        }
+    }
+}
+fn is_tool_result_step(v: &Value) -> bool {
+    if matches!(
+        v.get("source").and_then(Value::as_str),
+        Some("SYSTEM" | "USER_EXPLICIT")
+    ) {
+        return false;
+    }
+    if matches!(
+        kind(v),
+        "" | "UNSPECIFIED"
+            | "USER_INPUT"
+            | "PLANNER_RESPONSE"
+            | "EPHEMERAL_MESSAGE"
+            | "CONVERSATION_HISTORY"
+            | "CHECKPOINT"
+            | "SYSTEM_MESSAGE"
+            | "TASK_BOUNDARY"
+            | "KNOWLEDGE_ARTIFACTS"
+            | "KNOWLEDGE_GENERATION"
+            | "DIRECTORY_RULES"
+            | "TOOL_CALL_PROPOSAL"
+            | "TOOL_CALL_CHOICE"
+            | "PROPOSAL_FEEDBACK"
+            | "MANAGER_FEEDBACK"
+            | "SUGGESTED_RESPONSES"
+            | "CODE_ACKNOWLEDGEMENT"
+            | "ERROR_MESSAGE"
+            | "WAIT"
+            | "PLAN_INPUT"
+            | "BRAIN_UPDATE"
+            | "KI_INSERTION"
+            | "FINISH"
+            | "DUMMY"
+            | "CIDER_AGENT_DUMMY"
+    ) {
+        return false;
+    }
+    v.get("status").and_then(Value::as_str).is_some()
+        || v.get("is_error").and_then(Value::as_bool).is_some()
+        || v.get("content").and_then(Value::as_str).is_some()
+}
+// Older transcripts can omit status; an explicit nonterminal status must not
+// finish a pending call or consume its place in the family queue.
+fn is_terminal_tool_result(v: &Value) -> bool {
+    is_tool_result_step(v)
+        && matches!(
+            v.get("status").and_then(Value::as_str),
+            None | Some("DONE" | "ERROR" | "FAILED" | "CANCELLED" | "CANCELED")
+        )
+}
+// Native indices identify normal steps. Occurrence suffixes also distinguish
+// duplicate indices; unindexed steps use their original parsed-line slot.
+fn step_key(v: &Value, slot: usize, occurrences: &mut HashMap<u64, usize>) -> String {
+    match record_id(v) {
+        Some(index) => {
+            let count = occurrences.entry(index).or_default();
+            let key = if *count == 0 {
+                index.to_string()
+            } else {
+                format!("{index}:duplicate:{count}")
+            };
+            *count += 1;
+            key
+        }
+        None => format!("slot:{slot}"),
+    }
+}
 fn record_id(v: &Value) -> Option<u64> {
     v.get("step_index").and_then(Value::as_u64)
 }
@@ -495,7 +674,80 @@ fn user_text(s: &str) -> &str {
         .trim()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolFamily {
+    Generic,
+    Edit,
+    Directory,
+    View,
+    Command,
+    Search,
+    Web,
+    Other(String),
+}
+fn call_family(name: &str) -> ToolFamily {
+    match name {
+        "write_file"
+        | "write_to_file"
+        | "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "code_action"
+        | "file_change"
+        | "edit_notebook"
+        | "write_blob" => ToolFamily::Edit,
+        "list_dir" | "list_directory" => ToolFamily::Directory,
+        "view_file" | "read_file" | "view_file_outline" | "view_code_item" => ToolFamily::View,
+        "run_command" | "command_status" | "shell_exec" => ToolFamily::Command,
+        "grep_search" | "find_by_name" | "code_search" => ToolFamily::Search,
+        "search_web" => ToolFamily::Web,
+        _ => ToolFamily::Other(name.to_owned()),
+    }
+}
+fn result_family(name: &str) -> ToolFamily {
+    match name {
+        "GENERIC" => ToolFamily::Generic,
+        "CODE_ACTION" | "FILE_CHANGE" | "EDIT_NOTEBOOK" | "WRITE_BLOB" => ToolFamily::Edit,
+        "LIST_DIRECTORY" => ToolFamily::Directory,
+        "VIEW_FILE" | "VIEW_FILE_OUTLINE" | "VIEW_CODE_ITEM" => ToolFamily::View,
+        "RUN_COMMAND" | "SHELL_EXEC" | "COMMAND_STATUS" => ToolFamily::Command,
+        "GREP_SEARCH" | "FIND" | "CODE_SEARCH" => ToolFamily::Search,
+        "SEARCH_WEB" => ToolFamily::Web,
+        _ => ToolFamily::Other(name.to_ascii_lowercase()),
+    }
+}
+fn take_pending(pending: &mut VecDeque<Pending>, family: &ToolFamily) -> Option<Pending> {
+    let index = if *family == ToolFamily::Generic {
+        0
+    } else {
+        pending.iter().position(|p| p.family == *family)?
+    };
+    pending.remove(index)
+}
+enum CompactStepKind {
+    User,
+    Planner(Vec<(Option<String>, Option<String>, ToolFamily)>),
+    Result(bool, ToolFamily),
+    Other,
+}
+struct CompactEditStep {
+    key: String,
+    step_index: Option<u64>,
+    cwd: Option<String>,
+    kind: CompactStepKind,
+}
+impl CompactEditStep {
+    fn placeholder() -> Self {
+        Self {
+            key: String::new(),
+            step_index: Some(u64::MAX),
+            cwd: None,
+            kind: CompactStepKind::Other,
+        }
+    }
+}
 struct Pending {
+    family: ToolFamily,
     id: String,
     edit: Option<String>,
 }
@@ -504,82 +756,167 @@ fn parse_transcript(path: &Path, key: &str) -> Result<Session> {
         serde_json::from_str::<Value>(line)
             .is_ok_and(|v| matches!(kind(&v), "USER_INPUT" | "PLANNER_RESPONSE"))
     })?;
-    let retained: Vec<Value> = lines
+    let mut occurrences = HashMap::new();
+    let mut retained: Vec<Value> = lines
         .iter()
         .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(Value::is_object)
+        .enumerate()
+        .map(|(slot, mut v): (usize, Value)| {
+            let mut key = step_key(&v, slot, &mut occurrences);
+            // A window does not preserve absolute slots for unindexed steps.
+            // Keep these calls distinct from full-stream slots, rather than
+            // risk linking them to unrelated omitted calls.
+            if windowed && record_id(&v).is_none() {
+                key = format!("window:{key}");
+            }
+            v["_sessionwiki_step_key"] = Value::String(key);
+            v
+        })
         .collect();
-    let wanted: HashSet<u64> = retained
-        .iter()
-        .filter(|v| kind(v) == "GENERIC")
-        .filter_map(record_id)
-        .collect();
-    let mut links: HashMap<u64, String> = HashMap::new();
+    order_steps(&mut retained);
+    let mut links: HashMap<String, String> = HashMap::new();
     let mut pending = VecDeque::<Pending>::new();
+    let mut edits = Vec::new();
     let mut started: Option<DateTime<Utc>> = None;
     let mut ended: Option<DateTime<Utc>> = None;
     let mut raw_cwd = None;
     let mut tool_cwd = None;
-    let mut raw_paths = Vec::new();
-    // Stream the complete source for provenance, including middle tool steps
-    // outside a conversation window. Pending input is reduced to bounded edits.
+    let mut all = Vec::new();
+    let mut occurrences = HashMap::new();
     crate::util::for_each_line(path, |line| {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        if !v.is_object() {
+            return;
+        }
+        let key = step_key(&v, all.len(), &mut occurrences);
         let ts = stamp(&v);
         if let Some(t) = ts {
             started = Some(started.map_or(t, |s| s.min(t)));
             ended = Some(ended.map_or(t, |s| s.max(t)));
         }
-        if let Some(cwd) = workspace_cwd(&v) {
-            raw_cwd = Some(cwd);
-        }
-        match kind(&v) {
-            "USER_INPUT" => {
-                pending.clear();
-            }
+        let cwd = workspace_cwd(&v);
+        let kind = match kind(&v) {
+            "USER_INPUT" => CompactStepKind::User,
             "PLANNER_RESPONSE" => {
-                if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
-                    for (i, tc) in calls.iter().enumerate() {
+                let calls = v
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|tc| {
                         let input = args(tc);
-                        if tool_cwd.is_none() {
-                            tool_cwd = input
-                                .get("Cwd")
-                                .or_else(|| input.get("cwd"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned);
-                        }
-                        if pending.len() == 4096 {
-                            pending.pop_front();
-                        }
-                        pending.push_back(Pending {
-                            id: format!("{}:{i}", record_id(&v).unwrap_or(0)),
-                            edit: edit(
+                        let cwd = input
+                            .get("Cwd")
+                            .or_else(|| input.get("cwd"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        (
+                            edit(
                                 tc.get("name").and_then(Value::as_str).unwrap_or("?"),
                                 &input,
                                 ts,
                             ),
-                        });
+                            cwd,
+                            call_family(tc.get("name").and_then(Value::as_str).unwrap_or("?")),
+                        )
+                    })
+                    .collect();
+                CompactStepKind::Planner(calls)
+            }
+            _ if is_terminal_tool_result(&v) => CompactStepKind::Result(
+                v.get("status").and_then(Value::as_str) == Some("DONE")
+                    && !v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                result_family(kind(&v)),
+            ),
+            _ => CompactStepKind::Other,
+        };
+        all.push(CompactEditStep {
+            key,
+            step_index: record_id(&v),
+            cwd,
+            kind,
+        });
+    })?;
+    if windowed {
+        // Recounting retained rows cannot recover full-stream occurrences when
+        // an earlier duplicate fell outside the window. Quarantine all repeated
+        // indices, including planner IDs, so neither side can acquire a false link.
+        for v in &mut retained {
+            if record_id(v).is_some_and(|id| occurrences.get(&id).is_some_and(|n| *n > 1)) {
+                let key = v["_sessionwiki_step_key"].as_str().unwrap();
+                v["_sessionwiki_step_key"] = json!(format!("window:ambiguous:{key}"));
+            }
+        }
+    }
+    let wanted: HashSet<String> = retained
+        .iter()
+        .filter(|v| is_tool_result_step(v))
+        .filter_map(|v| v.get("_sessionwiki_step_key")?.as_str().map(str::to_owned))
+        .collect();
+    // Keep unindexed entries in their original slots, as in the message pass.
+    let mut indexed: Vec<_> = all
+        .iter_mut()
+        .filter(|s| s.step_index.is_some())
+        .map(|s| std::mem::replace(s, CompactEditStep::placeholder()))
+        .collect();
+    indexed.sort_by_key(|s| s.step_index);
+    let mut indexed = indexed.into_iter();
+    for slot in &mut all {
+        if slot.step_index == Some(u64::MAX) {
+            *slot = indexed.next().unwrap();
+        }
+    }
+    for step in all {
+        if let Some(cwd) = step.cwd {
+            raw_cwd = Some(cwd);
+        }
+        match step.kind {
+            CompactStepKind::User => pending.clear(),
+            CompactStepKind::Planner(calls) => {
+                for (i, (edit, cwd, family)) in calls.into_iter().enumerate() {
+                    if tool_cwd.is_none() {
+                        tool_cwd = cwd;
                     }
+                    if pending.len() == 4096 {
+                        pending.pop_front();
+                    }
+                    pending.push_back(Pending {
+                        family,
+                        id: format!("{}:{i}", step.key),
+                        edit,
+                    });
                 }
             }
-            "GENERIC" => {
-                if let Some(call) = pending.pop_front() {
-                    if v.get("status").and_then(Value::as_str) == Some("DONE")
-                        && !v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
-                    {
+            CompactStepKind::Result(done, family) => {
+                if let Some(call) = take_pending(&mut pending, &family) {
+                    if done && matches!(family, ToolFamily::Generic | ToolFamily::Edit) {
                         if let Some(edit) = call.edit {
-                            raw_paths.push(edit);
+                            edits.push(edit);
                         }
                     }
-                    if let Some(step) = record_id(&v).filter(|step| wanted.contains(step)) {
-                        links.insert(step, call.id);
+                    if wanted.contains(&step.key) {
+                        links.insert(step.key, call.id);
                     }
                 }
             }
-            _ => {}
+            CompactStepKind::Other => {}
         }
-    })?;
+    }
+    let retained_calls: HashSet<String> = retained
+        .iter()
+        .filter(|v| kind(v) == "PLANNER_RESPONSE")
+        .flat_map(|v| {
+            v.get("tool_calls")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(move |(i, _)| format!("{}:{i}", v["_sessionwiki_step_key"].as_str().unwrap()))
+        })
+        .collect();
     let mut messages = Vec::new();
     for v in &retained {
         let ts = stamp(v);
@@ -611,7 +948,10 @@ fn parse_transcript(path: &Path, key: &str) -> Result<Session> {
                         messages.push(Message::tool_call(
                             ts,
                             ToolCall {
-                                id: Some(format!("{}:{i}", record_id(v).unwrap_or(0))),
+                                id: Some(format!(
+                                    "{}:{i}",
+                                    v["_sessionwiki_step_key"].as_str().unwrap()
+                                )),
                                 name: tc
                                     .get("name")
                                     .and_then(Value::as_str)
@@ -623,21 +963,28 @@ fn parse_transcript(path: &Path, key: &str) -> Result<Session> {
                     }
                 }
             }
-            "GENERIC" => {
-                let call_id = record_id(v).and_then(|s| links.get(&s)).cloned();
+            _ if is_terminal_tool_result(v) => {
+                let step_key = v["_sessionwiki_step_key"].as_str().unwrap();
+                let call_id = links.get(step_key).cloned();
                 // A window may have dropped the corresponding call. Do not
                 // pair its output with an unrelated retained tool invocation.
-                if windowed && call_id.is_none() {
+                if windowed
+                    && call_id
+                        .as_ref()
+                        .is_none_or(|id| !retained_calls.contains(id))
+                {
                     continue;
                 }
                 messages.push(Message::tool_result(
                     ts,
                     ToolResult {
-                        call_id,
+                        // An explicit unknown ID blocks the shared folder's
+                        // positional fallback onto an incompatible pending call.
+                        call_id: Some(call_id.unwrap_or_else(|| format!("unmatched:{step_key}"))),
                         text: bounded_redacted_output(content),
                         is_error: matches!(
                             v.get("status").and_then(Value::as_str),
-                            Some("ERROR" | "FAILED")
+                            Some("ERROR" | "FAILED" | "CANCELLED" | "CANCELED")
                         ) || v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                     },
                 ));
@@ -659,7 +1006,7 @@ fn parse_transcript(path: &Path, key: &str) -> Result<Session> {
         subagent: false,
         messages,
         raw_cwd,
-        operational_edited_paths: super::dedup_raw_paths(raw_paths),
+        operational_edited_paths: super::dedup_raw_paths(edits),
         compacted_prefix: false,
     })
 }

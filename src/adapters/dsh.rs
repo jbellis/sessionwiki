@@ -50,7 +50,7 @@ impl Dsh {
                 .map(PathBuf::from)
                 .or_else(|| {
                     if self.acp {
-                        std::env::current_dir().ok().map(|cwd| cwd.join(".dsh-acp"))
+                        None
                     } else {
                         dirs::home_dir().map(|home| home.join(".dsh"))
                     }
@@ -92,7 +92,7 @@ impl Adapter for Dsh {
             return Some(Store {
                 keys: vec![],
                 files: vec![],
-                had_error: false,
+                had_error: true,
             });
         };
         let mut store = native::sources(&root);
@@ -118,13 +118,11 @@ impl Adapter for Dsh {
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 continue;
             }
-            let Some(modified) = ok_or_flag(metadata.modified(), &mut store.had_error) else {
+            let Some(token) =
+                ok_or_flag(native::change_token(&path, &metadata), &mut store.had_error)
+            else {
                 continue;
             };
-            let token = modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|time| time.as_millis().min(i64::MAX as u128) as i64)
-                .unwrap_or_default();
             store
                 .keys
                 .push((path.to_string_lossy().into_owned(), token));
@@ -211,10 +209,9 @@ fn parse_acp(path: &Path) -> Result<Session> {
                 ToolResult {
                     call_id: call_id.map(str::to_owned),
                     text: bounded_redacted_output(&text),
-                    is_error: outcome
-                        .and_then(|o| o.get("status"))
-                        .and_then(Value::as_str)
-                        == Some("failed"),
+                    is_error: outcome.is_some_and(|o| {
+                        o.get("status").and_then(Value::as_str) != Some("completed")
+                    }),
                 },
             ));
             continue;
@@ -247,7 +244,14 @@ fn parse_acp(path: &Path) -> Result<Session> {
             let redacted = crate::redact::redact(raw);
             let args: Value = serde_json::from_str(&redacted)
                 .unwrap_or_else(|_| Value::String(redacted.into_owned()));
-            if matches!(name, "write_file" | "edit_file") {
+            let completed = call
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| record.get("tool_outcomes")?.get(id))
+                .and_then(|outcome| outcome.get("status"))
+                .and_then(Value::as_str)
+                == Some("completed");
+            if completed && matches!(name, "write_file" | "edit_file") {
                 if let Ok(value) = serde_json::from_str::<Value>(raw) {
                     if let Some(path) = value["path"].as_str() {
                         raw_paths.push(path.to_owned());
@@ -395,5 +399,90 @@ mod tests {
         // project/session directory might have been replaced by a symlink.
         assert!(store.had_error);
         assert!(store.keys.is_empty());
+    }
+    #[test]
+    fn bridge_only_completed_outcomes_count_and_size_changes_token() {
+        use std::fs::FileTimes;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("sessions");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("sample.json");
+        let calls: Vec<_> = ["completed", "failed", "cancelled", "missing", "unknown"].iter().map(|id| json!({
+            "id": id, "function": {"name":"edit_file", "arguments": format!("{{\"path\":\"{id}.rs\"}}")}
+        })).collect();
+        let record = json!({"messages":[{"role":"assistant","tool_calls": calls}],
+            "tool_outcomes":{"completed":{"status":"completed"},"failed":{"status":"failed"},"cancelled":{"status":"cancelled"},"unknown":{"status":"pending"}}});
+        std::fs::write(&path, record.to_string()).unwrap();
+        let adapter = Dsh::in_home(home.path());
+        let before = adapter.store().unwrap().keys[0].1;
+        assert_eq!(
+            adapter.parse(&path).unwrap().operational_edited_paths,
+            ["completed.rs"]
+        );
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b" ").unwrap();
+        file.set_times(FileTimes::new().set_modified(time)).unwrap();
+        assert_ne!(before, adapter.store().unwrap().keys[0].1);
+        assert_eq!(
+            adapter.modified_at(path.to_str().unwrap()),
+            Some(time.into())
+        );
+    }
+
+    #[test]
+    fn acp_requires_explicit_environment() {
+        const CHILD: &str = "SESSIONWIKI_DSH_ACP_TEST_CHILD";
+        if let Some(expected) = std::env::var_os(CHILD) {
+            if expected == "disabled" {
+                assert!(Dsh::acp_default().root().is_none());
+                assert!(Dsh::acp_default().store().unwrap().had_error);
+                assert_eq!(
+                    crate::adapters::all()
+                        .iter()
+                        .filter(|a| a.name() == "dsh")
+                        .count(),
+                    1
+                );
+            } else {
+                assert_eq!(
+                    Dsh::acp_default().root(),
+                    Some(PathBuf::from(expected).join("sessions"))
+                );
+            }
+            return;
+        }
+        let isolated_home = tempfile::tempdir().unwrap();
+        for value in [None, Some("")] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "adapters::dsh::tests::acp_requires_explicit_environment",
+            ])
+            .env(CHILD, "disabled")
+            .env("HOME", isolated_home.path());
+            if let Some(value) = value {
+                cmd.env("DSH_ACP_DATA_DIR", value);
+            } else {
+                cmd.env_remove("DSH_ACP_DATA_DIR");
+            }
+            assert!(cmd.status().unwrap().success());
+        }
+        let home = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "adapters::dsh::tests::acp_requires_explicit_environment"
+            ])
+            .env("HOME", isolated_home.path())
+            .env(CHILD, home.path())
+            .env("DSH_ACP_DATA_DIR", home.path())
+            .status()
+            .unwrap()
+            .success());
     }
 }

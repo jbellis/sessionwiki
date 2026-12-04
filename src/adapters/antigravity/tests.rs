@@ -293,3 +293,343 @@ fn nullable_summary_fields_do_not_discard_other_conversations() {
         "unrelated metadata must not invalidate this conversation"
     );
 }
+
+const AGY_1014: &str = include_str!("../../../tests/fixtures/antigravity/agy-1.0.14-linux.jsonl");
+#[test]
+fn typed_capture_pairs_out_of_order_results_and_edits() {
+    let h = tempfile::tempdir().unwrap();
+    let p = transcript(
+        h.path(),
+        "antigravity-cli",
+        "s",
+        "transcript.jsonl",
+        AGY_1014,
+    );
+    let s = parse_transcript(&p, "s").unwrap();
+    let encoded = serde_json::to_value(&s.messages).unwrap().to_string();
+    for id in ["2:0", "2:1", "6:0"] {
+        assert!(encoded.matches(id).count() >= 2, "{id}: {encoded}");
+    }
+    assert_eq!(s.operational_edited_paths, ["/work/sample.txt"]);
+    assert!(encoded.contains("beta"));
+    assert!(encoded.contains("gamma"));
+    assert!(!encoded.contains("Resuming from a compaction"));
+}
+#[test]
+fn typed_failure_and_bookkeeping_do_not_create_edits() {
+    let h = tempfile::tempdir().unwrap();
+    for (status, error) in [
+        ("ERROR", false),
+        ("DONE", true),
+        ("RUNNING", false),
+        ("PENDING", false),
+    ] {
+        let mut steps: Vec<Value> = AGY_1014
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for v in &mut steps {
+            if kind(v) == "CODE_ACTION" {
+                v["status"] = json!(status);
+                v["is_error"] = json!(error);
+            }
+        }
+        steps.push(json!({"step_index": 3, "type":"TASK_BOUNDARY", "status":"DONE"}));
+        steps.push(json!({"step_index": 3, "type":"SYSTEM_MESSAGE", "status":"DONE"}));
+        let data = steps
+            .iter()
+            .map(|v| v.to_string() + "\n")
+            .collect::<String>();
+        let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+        assert!(parse_transcript(&p, "s")
+            .unwrap()
+            .operational_edited_paths
+            .is_empty());
+    }
+}
+#[test]
+fn missing_optional_columns_keep_available_metadata_and_activity() {
+    let h = tempfile::tempdir().unwrap();
+    let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", LIVE);
+    std::fs::File::open(&p)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1600000000)),
+        )
+        .unwrap();
+    let c = rusqlite::Connection::open(h.path().join("antigravity-cli/conversation_summaries.db"))
+        .unwrap();
+    c.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,parent_conversation_id TEXT); INSERT INTO conversation_summaries VALUES('s','Native','parent')").unwrap();
+    let a = Antigravity::cli_in_home(h.path());
+    let store = a.store().unwrap();
+    let key = &store.keys[0].0;
+    let s = a.parse_key(key).unwrap();
+    assert_eq!(s.title, "Native");
+    assert!(s.subagent);
+    assert_eq!(a.modified_at(key).unwrap().timestamp(), 1600000000);
+    assert!(a.sync_activity_at(key, true) > a.modified_at(key));
+    let report = crate::adapters::report(&a).unwrap();
+    assert_eq!(report.newest.unwrap().timestamp(), 1600000000);
+}
+
+#[test]
+fn typed_results_skip_incompatible_pending_edits() {
+    use crate::model::{ToolEvent, ToolPart};
+    let h = tempfile::tempdir().unwrap();
+    for (result_type, call_name) in [
+        ("VIEW_FILE", "view_file"),
+        ("LIST_DIRECTORY", "list_dir"),
+        ("RUN_COMMAND", "run_command"),
+        ("SEARCH_WEB", "search_web"),
+        ("GREP_SEARCH", "grep_search"),
+    ] {
+        let data = [
+            json!({"step_index":0,"type":"PLANNER_RESPONSE","tool_calls":[
+                {"name":"replace_file_content","args":{"TargetFile":"/work/sample.txt","TargetContent":"old","ReplacementContent":"new"}},
+                {"name":call_name,"args":{}}
+            ]}),
+            json!({"step_index":1,"type":result_type,"source":"MODEL","status":"DONE","content":"read-only result"}),
+        ].iter().map(|v| v.to_string()+"\n").collect::<String>();
+        let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+        let s = parse_transcript(&p, "s").unwrap();
+        assert!(s.operational_edited_paths.is_empty(), "{result_type}");
+        let result = s
+            .messages
+            .iter()
+            .find_map(|m| match &m.tool {
+                Some(ToolEvent::Part(ToolPart::Result(r))) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result.call_id.as_deref(), Some("0:1"), "{result_type}");
+    }
+}
+
+#[test]
+fn preferred_log_uses_completion_before_full_format() {
+    let h = tempfile::tempdir().unwrap();
+    let running =
+        json!({"step_index":4,"type":"CODE_ACTION","status":"RUNNING","content":"pending"})
+            .to_string();
+    let done = running.replace("RUNNING", "DONE");
+    let full = transcript(
+        h.path(),
+        "antigravity-cli",
+        "s",
+        "transcript_full.jsonl",
+        &done,
+    );
+    let compact = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &done);
+    let dir = full.parent().unwrap().parent().unwrap().parent().unwrap();
+    // Compact is newer on disk even when its step content is identical.
+    std::fs::File::open(&full)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+        .unwrap();
+    assert_eq!(preferred(dir).unwrap(), full);
+    std::fs::write(&full, running).unwrap();
+    assert_eq!(preferred(dir).unwrap(), compact);
+}
+
+#[test]
+fn unmatched_typed_result_stays_orphaned_after_summary_folding() {
+    use crate::model::ToolEvent;
+    let h = tempfile::tempdir().unwrap();
+    for indexed in [false, true] {
+        let mut steps = [
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"replace_file_content","args":{"TargetFile":"/work/sample.txt","ReplacementContent":"new"}}]}),
+            json!({"type":"VIEW_FILE","status":"DONE","content":"Unique unrelated view output"}),
+        ];
+        if indexed {
+            for (i, step) in steps.iter_mut().enumerate() {
+                step["step_index"] = json!(i);
+            }
+        }
+        let data = steps
+            .iter()
+            .map(|v| v.to_string() + "\n")
+            .collect::<String>();
+        let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+        let mut s = parse_transcript(&p, "s").unwrap();
+        assert!(s.operational_edited_paths.is_empty());
+        crate::tool_summary::fold_tool_parts(&mut s);
+        assert_eq!(s.messages.len(), 2);
+        let Some(ToolEvent::Summary(edit)) = &s.messages[0].tool else {
+            panic!("missing edit summary")
+        };
+        assert_eq!(edit.name, "replace_file_content");
+        assert!(edit.output.is_none());
+        assert!(edit.is_error.is_none());
+        assert!(s.messages[0].text.ends_with(" ⇒ pending"));
+        let Some(ToolEvent::Summary(orphan)) = &s.messages[1].tool else {
+            panic!("missing orphan summary")
+        };
+        assert_eq!(
+            orphan.output.as_deref(),
+            Some("Unique unrelated view output")
+        );
+    }
+}
+
+#[test]
+fn unindexed_steps_have_distinct_ids_and_fold_compatible_results() {
+    use crate::model::{ToolEvent, ToolPart};
+    let h = tempfile::tempdir().unwrap();
+    let data = [
+        json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"replace_file_content","args":{"TargetFile":"/work/sample.txt","ReplacementContent":"new"}}]}),
+        json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"view_file","args":{}}]}),
+        json!({"type":"VIEW_FILE","status":"DONE","content":"Unindexed view output"}),
+        json!({"type":"CODE_ACTION","status":"DONE","content":"Unindexed edit output"}),
+    ].iter().map(|v| v.to_string()+"\n").collect::<String>();
+    let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+    let mut s = parse_transcript(&p, "s").unwrap();
+    let ids: Vec<_> = s
+        .messages
+        .iter()
+        .filter_map(|m| match &m.tool {
+            Some(ToolEvent::Part(ToolPart::Call(c))) => c.id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    let links: Vec<_> = s
+        .messages
+        .iter()
+        .filter_map(|m| match &m.tool {
+            Some(ToolEvent::Part(ToolPart::Result(r))) => r.call_id.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links, vec![ids[1].clone(), ids[0].clone()]);
+    assert_eq!(s.operational_edited_paths.len(), 1);
+    crate::tool_summary::fold_tool_parts(&mut s);
+    assert_eq!(s.messages.len(), 2);
+    for (i, output) in ["Unindexed edit output", "Unindexed view output"]
+        .iter()
+        .enumerate()
+    {
+        let Some(ToolEvent::Summary(summary)) = &s.messages[i].tool else {
+            panic!("missing linked summary")
+        };
+        assert_eq!(summary.output.as_deref(), Some(*output));
+        assert_eq!(summary.is_error, Some(false));
+    }
+}
+
+#[test]
+fn cancelled_results_are_errors_without_edit_provenance() {
+    use crate::model::{ToolEvent, ToolPart};
+    let h = tempfile::tempdir().unwrap();
+    for status in ["CANCELLED", "CANCELED"] {
+        for step_type in ["GENERIC", "CODE_ACTION"] {
+            let data = edit_log(status).replace("GENERIC", step_type);
+            let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+            let mut s = parse_transcript(&p, "s").unwrap();
+            let result = s
+                .messages
+                .iter()
+                .find_map(|m| match &m.tool {
+                    Some(ToolEvent::Part(ToolPart::Result(r))) => Some(r),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(result.is_error, "{status} {step_type}");
+            assert_eq!(result.call_id.as_deref(), Some("1:0"));
+            assert!(s.operational_edited_paths.is_empty());
+            crate::tool_summary::fold_tool_parts(&mut s);
+            let summary = s
+                .messages
+                .iter()
+                .find_map(|m| match &m.tool {
+                    Some(ToolEvent::Summary(s)) if s.name == "edit_file" => Some(s),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(summary.is_error, Some(true));
+        }
+    }
+}
+
+#[test]
+fn nonterminal_results_do_not_finish_or_consume_pending_calls() {
+    let h = tempfile::tempdir().unwrap();
+    for step_type in ["GENERIC", "CODE_ACTION"] {
+        for status in ["RUNNING", "PENDING", "QUEUED"] {
+            let data = edit_log(status).replace("GENERIC", step_type);
+            let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+            let mut s = parse_transcript(&p, "s").unwrap();
+            crate::tool_summary::fold_tool_parts(&mut s);
+            assert!(s.messages.last().unwrap().text.ends_with(" ⇒ pending"));
+            assert!(s.operational_edited_paths.is_empty());
+            let completed = format!(
+                "{data}{}\n",
+                json!({"step_index":3,"type":step_type,"status":"DONE","content":"Final output"})
+            );
+            std::fs::write(&p, completed).unwrap();
+            let mut s = parse_transcript(&p, "s").unwrap();
+            assert_eq!(s.operational_edited_paths.len(), 1);
+            crate::tool_summary::fold_tool_parts(&mut s);
+            assert!(s.messages.last().unwrap().text.contains(" ⇒ ok"));
+            assert_eq!(s.messages.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn windowed_duplicate_indices_never_link_to_a_different_occurrence() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::util::TEST_WINDOW.with(|w| w.set(None));
+        }
+    }
+    let h = tempfile::tempdir().unwrap();
+    for duplicate_planners in [false, true] {
+        let steps = [
+            json!({"step_index":0,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"view_file","args":{}}]}),
+            json!({"step_index":if duplicate_planners {0} else {1},"type":"PLANNER_RESPONSE","tool_calls":[{"name":"view_file","args":{}}]}),
+            json!({"step_index":2,"type":"VIEW_FILE","status":"DONE","content":"first output"}),
+            json!({"step_index":3,"type":"CHECKPOINT","content":"x".repeat(8000)}),
+            json!({"step_index":if duplicate_planners {4} else {2},"type":"VIEW_FILE","status":"DONE","content":"second output"}),
+        ];
+        let data = steps
+            .iter()
+            .map(|v| v.to_string() + "\n")
+            .collect::<String>();
+        let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+        crate::util::TEST_WINDOW.with(|w| w.set(Some((400, 1, 150))));
+        let _reset = Reset;
+        let mut s = parse_transcript(&p, "s").unwrap();
+        assert_eq!(
+            s.messages.len(),
+            2,
+            "only the two retained calls are safe to link"
+        );
+        crate::tool_summary::fold_tool_parts(&mut s);
+        assert!(s.messages.iter().all(|m| m.text.ends_with(" ⇒ pending")));
+    }
+}
+
+#[test]
+fn failed_and_status_less_results_finish_their_calls() {
+    let h = tempfile::tempdir().unwrap();
+    let mut steps: Vec<Value> = edit_log("DONE")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    steps[2].as_object_mut().unwrap().remove("status");
+    let status_less: String = steps.iter().map(|v| v.to_string() + "\n").collect();
+    for (data, outcome) in [
+        (edit_log("ERROR"), " ⇒ error"),
+        (edit_log("FAILED"), " ⇒ error"),
+        (status_less, " ⇒ ok"),
+    ] {
+        let p = transcript(h.path(), "antigravity-cli", "s", "transcript.jsonl", &data);
+        let mut s = parse_transcript(&p, "s").unwrap();
+        crate::tool_summary::fold_tool_parts(&mut s);
+        let text = &s.messages.last().unwrap().text;
+        assert!(text.contains(outcome), "{text}");
+    }
+}

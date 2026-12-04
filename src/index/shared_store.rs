@@ -5,7 +5,7 @@ use super::{
 };
 use crate::adapters::{self, Adapter, Store};
 use anyhow::Result;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -48,7 +48,49 @@ fn needs_parse(
         return false;
     }
     previous.is_some_and(|row| row.2 || row.0 < 0 || row.1 < 0)
-        || since.is_none_or(|s| adapter.modified_at(key).map_or(token, |t| t.timestamp()) >= s)
+        || since.is_none_or(|s| {
+            adapter
+                .sync_activity_at(key, previous.is_some())
+                .map_or(token, |t| t.timestamp())
+                >= s
+        })
+}
+
+fn preserve_unavailable(
+    conn: &Connection,
+    adapter: &dyn Adapter,
+    source_key: &str,
+    indexed_key: &str,
+    session: &mut crate::model::Session,
+) -> Result<()> {
+    let unavailable = adapter.unavailable_metadata(source_key);
+    if unavailable.any() {
+        let previous = conn
+            .query_row(
+                "SELECT title,project,kind='sub' FROM files WHERE path=?1",
+                [indexed_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((title, project, subagent)) = previous {
+            if unavailable.title {
+                session.title = title;
+            }
+            if unavailable.project {
+                session.project = project;
+            }
+            if unavailable.subagent {
+                session.subagent = subagent;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn warn_incomplete(tool: &str) {
@@ -126,6 +168,7 @@ fn sync_aliased(
             } else {
                 key
             };
+            preserve_unavailable(&tx, adapter, key, indexed_key, session)?;
             index_one(&tx, session, indexed_key, token, 0, options.output_mode)?;
             known.insert(indexed_key.clone(), (token, 0, false));
         }
@@ -199,7 +242,7 @@ fn sync_store(
                 eprint!("\r[{tool}] indexing {}/{total}", i + 1);
                 std::io::stderr().flush().ok();
             }
-            let session = match adapters::parse_session_key(adapter, key) {
+            let mut session = match adapters::parse_session_key(adapter, key) {
                 Ok(session) => session,
                 Err(error) => {
                     failed += 1;
@@ -208,6 +251,7 @@ fn sync_store(
                     continue;
                 }
             };
+            preserve_unavailable(&tx, adapter, key, key, &mut session)?;
             index_one(&tx, &session, key, *token, 0, output_mode)?;
             known.insert((*key).clone(), (*token, 0, false));
             on_progress(i + 1, Some(total));

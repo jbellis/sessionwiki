@@ -195,17 +195,24 @@ impl Adapter for Muse {
         } = self.discover();
         let mut keys = Vec::with_capacity(files.len());
         for file in &files {
-            let Some(modified) =
-                ok_or_flag(file.metadata().and_then(|m| m.modified()), &mut had_error)
-            else {
+            let Some((modified, len)) = ok_or_flag(
+                file.metadata().and_then(|m| Ok((m.modified()?, m.len()))),
+                &mut had_error,
+            ) else {
                 continue;
             };
-            // Keys match Mj's former adapter; tokens use milliseconds as
-            // required by Store's scan reporting, catching subsecond updates.
-            let token = modified
+            // Persist a stable fingerprint; modified_at supplies actual dates
+            // for reporting and bounded sync independently of this opaque token.
+            let nanos = modified
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|age| age.as_millis().min(i64::MAX as u128) as i64)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .as_nanos();
+            let mut hash = 0xcbf29ce484222325u64;
+            for byte in nanos.to_le_bytes().into_iter().chain(len.to_le_bytes()) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            let token = (hash & i64::MAX as u64) as i64;
             keys.push((file.to_string_lossy().into_owned(), token));
         }
         Some(Store {
@@ -252,6 +259,7 @@ impl Adapter for Muse {
             crate::util::for_each_line(path, |line| provenance.line(line, stream.as_deref()))?;
             projection.cwd = provenance.cwd;
             projection.raw_paths = provenance.raw_paths;
+            projection.failed = provenance.failed;
         }
         let title = projection
             .title
@@ -267,7 +275,14 @@ impl Adapter for Muse {
             subagent: false,
             messages: projection.messages,
             raw_cwd: projection.cwd,
-            operational_edited_paths: super::dedup_raw_paths(projection.raw_paths),
+            operational_edited_paths: super::dedup_raw_paths(
+                projection
+                    .raw_paths
+                    .into_iter()
+                    .filter(|(id, _)| id.as_ref().is_none_or(|id| !projection.failed.contains(id)))
+                    .map(|(_, path)| path)
+                    .collect(),
+            ),
             compacted_prefix: false,
         })
     }
@@ -439,7 +454,8 @@ struct Projection {
     started: Option<DateTime<Utc>>,
     ended: Option<DateTime<Utc>>,
     messages: Vec<Message>,
-    raw_paths: Vec<String>,
+    raw_paths: Vec<(Option<String>, String)>,
+    failed: HashSet<String>,
     records: HashSet<String>,
     intents: HashSet<String>,
     assistants: HashSet<String>,
@@ -476,7 +492,9 @@ impl Projection {
         let committed =
             runtime && payload["kind"] == "run" && kind == "assistant_tool_calls_committed";
         let alternate = kind != "assistant_tool_calls_committed" && kind.contains("tool_call");
-        if self.provenance_only && !(metadata || committed || alternate) {
+        let result_batch =
+            runtime && payload["kind"] == "run" && kind == "tool_result_batch_committed";
+        if self.provenance_only && !(metadata || committed || alternate || result_batch) {
             return;
         }
         if !first_id(&mut self.records, value.get("id")) {
@@ -499,10 +517,10 @@ impl Projection {
         }
         if committed {
             for call in event["tool_calls"].as_array().into_iter().flatten() {
-                collect_call_paths(call, &mut self.raw_paths);
+                self.collect_paths(call);
             }
         } else if alternate {
-            collect_call_paths(event, &mut self.raw_paths);
+            self.collect_paths(event);
         }
         match value["payload_type"].as_str() {
             Some("session.name.changed") if !retained => {
@@ -553,6 +571,18 @@ impl Projection {
         }
     }
 
+    fn collect_paths(&mut self, call: &Value) {
+        let id = call
+            .get("call_id")
+            .or_else(|| call.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut paths = Vec::new();
+        collect_call_paths(call, &mut paths);
+        self.raw_paths
+            .extend(paths.into_iter().map(|path| (id.clone(), path)));
+    }
+
     fn message(&mut self, role: Role, text: &str, ts: Option<DateTime<Utc>>) {
         self.messages.push(Message {
             role,
@@ -592,10 +622,18 @@ impl Projection {
     }
 
     fn result(&mut self, result: &Value, ts: Option<DateTime<Utc>>) {
+        let id = result.get("tool_call_id").or_else(|| result.get("call_id"));
+        if result["is_error"].as_bool() == Some(true) {
+            if let Some(id) = id.and_then(Value::as_str) {
+                self.failed.insert(id.to_owned());
+            }
+        }
+        if self.provenance_only {
+            return;
+        }
         let Some(text) = result["text"].as_str() else {
             return;
         };
-        let id = result.get("tool_call_id").or_else(|| result.get("call_id"));
         if !first_id(&mut self.results, id) {
             return;
         }
@@ -883,15 +921,10 @@ mod tests {
         assert_eq!(store.files, found.files);
         assert_eq!(store.keys.len(), 1);
         assert_eq!(store.keys[0].0, path.to_string_lossy());
-        let modified = path
-            .metadata()
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        assert_eq!(store.keys[0].1, modified);
+        assert_eq!(
+            adapter.modified_at(&store.keys[0].0),
+            Some(path.metadata().unwrap().modified().unwrap().into())
+        );
         let parsed = adapter.parse_key(&store.keys[0].0).unwrap();
         assert_eq!(parsed.id, crate::util::short_id(&store.keys[0].0));
         assert_eq!(parsed.path, path);
@@ -954,14 +987,10 @@ mod tests {
             before.keys[0].0, after.keys[0].0,
             "the file key stays stable"
         );
-        assert_eq!(after.keys[0].1, before.keys[0].1 + 1);
-        assert_eq!(before.keys[0].1 / 1000, after.keys[0].1 / 1000);
+        assert_ne!(after.keys[0].1, before.keys[0].1);
         assert_eq!(
-            adapter
-                .modified_at(&after.keys[0].0)
-                .unwrap()
-                .timestamp_millis(),
-            after.keys[0].1
+            adapter.modified_at(&after.keys[0].0),
+            Some((initial_mtime + Duration::from_millis(1)).into())
         );
         assert_eq!(
             path.parent()
@@ -1468,5 +1497,82 @@ mod tests {
             "the head's retained call is not duplicated by the provenance pass"
         );
         assert_eq!(calls[0].id.as_deref(), Some("retained-call"));
+    }
+    #[test]
+    fn edits_resolve_against_the_workspace_and_skip_failed_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let call =
+            |id: &str, name: &str, args: Value| json!({"call_id":id, "name":name, "args":args});
+        let records = vec![
+            record(
+                1,
+                "runtime.session.metadata",
+                json!({"record":{"workspace_root":"/work/app"}}),
+            ),
+            run(
+                2,
+                json!({"kind":"assistant_tool_calls_committed", "tool_calls":[
+                    call("edit-ok", "edit_file", json!({"path":"./src/../lib.rs", "find":"a", "replace":"b"}).to_string().into()),
+                    call("edit-failed", "edit_file", json!({"path":"failed.rs", "find":"a", "replace":"b"})),
+                    call("write", "write_file", json!({"path":"/abs/new.rs", "content":"fn main() {}\n"})),
+                    call("rename", "move_file", json!({"path":"old.rs", "target_path":"new/place.rs"})),
+                    call("read", "read_file", json!({"path":"read.rs"})),
+                ]}),
+            ),
+            run(
+                3,
+                json!({"kind":"tool_result_batch_committed", "results":[
+                    {"tool_call_id":"edit-failed", "text":"no match", "is_error":true},
+                ]}),
+            ),
+        ];
+        let path = write(directory.path(), "session-1/session.jsonl", &records);
+        let session = Muse::default().parse(&path).unwrap();
+        let mut touched = session.operational_edited_paths.clone();
+        touched.sort();
+        assert_eq!(
+            touched,
+            ["./src/../lib.rs", "/abs/new.rs", "new/place.rs", "old.rs"]
+        );
+    }
+
+    #[test]
+    fn windowed_sessions_keep_workspace_and_failed_results_from_the_omitted_middle() {
+        let directory = tempfile::tempdir().unwrap();
+        let records = vec![
+            intent(1, "first", "first prompt"),
+            run(2, json!({"kind":"padding", "text":"x".repeat(5000)})),
+            record(
+                3,
+                "runtime.session.metadata",
+                json!({"record":{"workspace_root":"/work/middle"}}),
+            ),
+            run(
+                4,
+                json!({"kind":"assistant_tool_calls_committed", "tool_calls":[
+                    {"call_id":"bad", "name":"edit_file", "args":{"path":"bad.rs", "replace":"x"}},
+                    {"call_id":"good", "name":"edit_file", "args":{"path":"good.rs", "replace":"y"}},
+                ]}),
+            ),
+            run(
+                5,
+                json!({"kind":"tool_result_batch_committed", "results":[
+                    {"tool_call_id":"bad", "text":"no match", "is_error":true},
+                ]}),
+            ),
+            run(6, json!({"kind":"padding", "text":"x".repeat(5000)})),
+            intent(7, "last", "latest prompt"),
+        ];
+        let path = write(directory.path(), "session-1/session.jsonl", &records);
+        let adapter = Muse::default();
+        let full = adapter.parse(&path).unwrap();
+        crate::util::TEST_WINDOW.with(|window| window.set(Some((1024, 1024, 1024))));
+        let windowed = adapter.parse(&path).unwrap();
+        crate::util::TEST_WINDOW.with(|window| window.set(None));
+        assert!(windowed.messages.len() < full.messages.len());
+        for session in [&full, &windowed] {
+            assert_eq!(session.project, "/work/middle");
+            assert_eq!(session.operational_edited_paths, ["good.rs"]);
+        }
     }
 }

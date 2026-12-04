@@ -214,12 +214,9 @@ impl Adapter for GrokBuild {
                         None | Some("human" | "interjection")
                     ) =>
                 {
-                    push_text(
-                        &mut messages,
-                        Role::User,
-                        &content_text(&record["content"]),
-                        ts,
-                    );
+                    if let Some(text) = user_text(&record["content"]) {
+                        push_text(&mut messages, Role::User, &text, ts);
+                    }
                 }
                 Some("assistant") => {
                     push_text(
@@ -493,6 +490,22 @@ fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
         .as_i64()
         .and_then(DateTime::from_timestamp_millis)
         .or_else(|| value.as_str().and_then(super::parse_ts))
+}
+
+/// The human's words from a user record. Grok Build wraps each prompt in
+/// `<user_query>` and opens every session with a `<user_info>` environment
+/// block that carries no synthetic reason; that block is not the user's input.
+fn user_text(content: &Value) -> Option<String> {
+    let text = content_text(content);
+    let text = text.trim();
+    if text.starts_with("<user_info>") {
+        return None;
+    }
+    let inner = text
+        .strip_prefix("<user_query>")
+        .and_then(|rest| rest.strip_suffix("</user_query>"))
+        .unwrap_or(text);
+    Some(inner.trim().to_owned())
 }
 
 fn content_text(value: &Value) -> String {
@@ -882,5 +895,41 @@ mod tests {
         let parsed = GrokBuild::in_home(tmp.path()).parse(&path).unwrap();
         assert_eq!(parsed.operational_edited_paths, ["middle.rs"]);
         crate::util::TEST_WINDOW.with(|w| w.set(None));
+    }
+    #[test]
+    fn environment_block_is_not_a_prompt_and_user_query_wrapper_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = fixture(
+            tmp.path(),
+            "%2Frepo",
+            "uuid",
+            json!({}),
+            &[
+                json!({"type":"user","content":[{"type":"text","text":"<user_info>\nOS Version: linux\n</user_info>"}]}),
+                json!({"type":"user","content":[{"type":"text","text":"<user_query>\nfix the bug\n</user_query>"}],"prompt_index":0}),
+                json!({"type":"user","synthetic_reason":"task_completed","content":[{"type":"text","text":"<system-reminder>done</system-reminder>"}],"prompt_index":1}),
+            ],
+        );
+        let session = GrokBuild::in_home(tmp.path()).parse(&path).unwrap();
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages[0].text, "fix the bug");
+        assert_eq!(session.title, "fix the bug");
+    }
+
+    #[test]
+    fn failed_edit_results_do_not_count_as_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = fixture(
+            tmp.path(),
+            "%2Frepo",
+            "uuid",
+            json!({}),
+            &[
+                json!({"type":"assistant","tool_calls":[{"id":"bad","name":"search_replace","arguments":"{\"file_path\":\"a.rs\",\"new_string\":\"x\"}"}]}),
+                json!({"type":"tool_result","tool_call_id":"bad","content":"no match","is_error":true}),
+            ],
+        );
+        let session = GrokBuild::in_home(tmp.path()).parse(&path).unwrap();
+        assert!(session.operational_edited_paths.is_empty());
     }
 }
