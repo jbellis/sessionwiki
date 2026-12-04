@@ -1587,62 +1587,26 @@ mod tests {
         }
     }
 
-    // The 1.0.3 receipts preserve selected native fields. The surrounding
-    // envelopes here are synthetic and follow the complete 1.4.24 fixture.
-    fn receipt_records(receipt: &str) -> Vec<Value> {
-        let receipt: Value = serde_json::from_str(receipt).unwrap();
-        receipt["records"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let sequence = i as u64 + 2;
-                let payload_type = item["payload_type"].as_str().unwrap();
-                if payload_type == "runtime.session" {
-                    run(sequence, item["event"].clone())
-                } else {
-                    record(
-                        sequence,
-                        payload_type,
-                        json!({
-                            "kind":"tool_batch_effect", "run_id":"run-1", "record":item["record"]
-                        }),
-                    )
-                }
-            })
-            .collect()
-    }
-
     #[test]
     fn captured_muse_103_failed_and_successful_edits() {
-        let directory = tempfile::tempdir().unwrap();
-        for (name, receipt, expected) in [
-            (
-                "success",
-                include_str!("../../tests/fixtures/muse/muse-1.0.3-linux-receipts/success.json"),
-                vec!["sample.txt"],
-            ),
-            (
-                "failed",
-                include_str!("../../tests/fixtures/muse/muse-1.0.3-linux-receipts/failed.json"),
-                vec![],
-            ),
-        ] {
-            let mut records = vec![intent(1, "prompt", "test")];
-            let mut captured = receipt_records(receipt);
-            // Place the terminal in the omitted middle of a forced window.
-            captured.insert(
-                2,
-                run(20, json!({"kind":"padding", "text":"x".repeat(5000)})),
-            );
-            records.extend(captured);
-            records.push(intent(30, "end", "done"));
-            let path = write(directory.path(), &format!("{name}/session.jsonl"), &records);
-            for window in [None, Some((300, 300, 300))] {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/muse/muse-1.0.3-linux");
+        for (name, expected) in [("success", vec!["sample.txt"]), ("failed", vec![])] {
+            let path = root.join(name).join("session.jsonl");
+            for window in [None, Some((4096, 4096, 4096))] {
                 crate::util::TEST_WINDOW.with(|w| w.set(window));
+                if window.is_some() {
+                    let (lines, windowed) = crate::util::session_lines(&path).unwrap();
+                    assert!(windowed);
+                    if name == "failed" {
+                        assert!(!lines
+                            .iter()
+                            .any(|line| line.contains("tool_batch.effect.terminal")));
+                    }
+                }
                 let session = Muse::default().parse(&path).unwrap();
                 crate::util::TEST_WINDOW.with(|w| w.set(None));
+                assert_eq!(session.raw_cwd.as_deref(), Some("/work/example"), "{name}");
                 assert_eq!(session.operational_edited_paths, expected, "{name}");
             }
         }
